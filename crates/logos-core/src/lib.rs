@@ -4,6 +4,7 @@ pub mod config;
 pub mod json;
 pub mod safetensors;
 pub mod tensor;
+pub mod tokenizer;
 
 /// Returns basic runtime environment info for diagnostics and benchmarking.
 pub fn runtime_info() -> String {

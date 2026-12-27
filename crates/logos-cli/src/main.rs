@@ -3,6 +3,7 @@ use std::path::Path;
 
 use logos_core::config::ModelConfig;
 use logos_core::safetensors::SafetensorsFile;
+use logos_core::tokenizer::Tokenizer;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -34,8 +35,28 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("tokenize") {
+        let (Some(tok_path), Some(text)) = (args.get(2), args.get(3)) else {
+            eprintln!("Usage: logos tokenize <tokenizer.json> <text>");
+            std::process::exit(1);
+        };
+        let tok = match Tokenizer::from_file(tok_path) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("failed to load tokenizer: {err}");
+                std::process::exit(1);
+            }
+        };
+        let ids = tok.encode(text);
+        let decoded = tok.decode(&ids);
+        println!("vocab_size: {}", tok.vocab_size());
+        println!("token_ids ({}): {:?}", ids.len(), ids);
+        println!("decoded:    {decoded:?}");
+        return;
+    }
+
     println!("{}", logos_core::runtime_info());
-    println!("Usage: logos [--info | --stdin | inspect <file>]");
+    println!("Usage: logos [--info | --stdin | inspect <file> | tokenize <tokenizer.json> <text>]");
 }
 
 fn cmd_inspect(path: &Path) -> Result<(), String> {

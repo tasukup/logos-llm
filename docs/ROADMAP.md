@@ -8,7 +8,7 @@
 - [x] Rust ツールチェーン環境構築（Mac M4: `rustc 1.101.0`）
 - [x] Cargo ワークスペース初期化・テスト基盤整備（`logos-core` / `logos-cli`）
 - [x] Intel Mac（`king@mini` / Debian 12 `x86_64` / i7-4578U AVX2+F16C / 15 GiB RAM）のスペック計測
-- [ ] `king@mini` への Rust 環境整備・クロス動作検証
+- [x] `king@mini` への Rust 環境整備（`rustc 1.101.0` / `x86_64-unknown-linux-gnu`）
 
 ## Phase 1: モデルローダ & テンソル基盤
 - [x] `.safetensors` バイナリパーサのフルスクラッチ実装（ヘッダ遅延読み込み・F32/BF16/F16 デコード）
@@ -17,9 +17,9 @@
 - [ ] 実モデル（`DeepSeek-R1-Distill-Qwen-1.5B`）の `.safetensors` / `config.json` 実データ読み込み検証
 
 ## Phase 2: トークナイザ（BPE）
-- [ ] Hugging Face `tokenizer.json`（バイトレベル BPE）のフルスクラッチ実装
-- [ ] チャットテンプレート（ChatML / Qwen 形式・`<think>` タグ対応）の実装
-- [ ] 日本語・英語・コード混在テキストでのエンコード／デコード往復テスト
+- [x] Hugging Face `tokenizer.json`（バイトレベル BPE）のフルスクラッチ実装
+- [x] チャットテンプレート（DeepSeek-R1 / `<think>` タグ対応）の実装
+- [x] 日本語・英語・数字混在テキストでのエンコード／デコード実データ往復テスト（151,665 語彙）
 
 ## Phase 3: Transformer 推論エンジン（1.5B〜3B 稼働）
 - [ ] RMSNorm / RoPE / Grouped-Query Attention（GQA）＋ KV Cache / SwiGLU
