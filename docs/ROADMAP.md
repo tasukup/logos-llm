@@ -1,38 +1,41 @@
 # Roadmap — logos-llm
 
-外部 ML フレームワークを使わず、Rust でゼロから LLM を構築するための段階的ロードマップです。各フェーズでは「まず純粋 Rust で数学的に正しい基準実装を作り、単体テスト・勾配チェックを通したうえで高速化する」ことを原則とします。
+外部 ML フレームワークを使わず、Rust でゼロから LLM エンジンを構築し、**Qwen / DeepSeek-R1-Distill-Qwen 系のオープンウェイトを即戦力として動かす**ための段階的ロードマップです。  
+基本入力元として **Gemini からの連携入力** を想定し、早期からクリーンな入出力インターフェース（CLI / stdio / JSON / ローカル API）を整備します。
 
 ## Phase 0: 基盤整備
 - [x] リポジトリ構成・開発記録テンプレートの整備
-- [ ] Rust ツールチェーン環境構築（Mac M4 / Mac Intel）
-- [ ] Cargo ワークスペース初期化・CI（テスト / clippy / fmt）整備
-- [ ] Mac M4 / Mac Intel のベースライン性能測定（ベンチマーク基盤）
+- [x] Rust ツールチェーン環境構築（Mac M4: `rustc 1.101.0` / Mac Intel は後日）
+- [x] Cargo ワークスペース初期化・テスト基盤整備（`logos-core` / `logos-cli`）
 
-## Phase 1: テンソル & 自動微分エンジン（Autograd）
-- [ ] 多次元配列 `Tensor`（メモリレイアウト・ストライド・ブロードキャスト）
-- [ ] 基本演算（要素積・加算・転置・行列積 `matmul`）
-- [ ] 計算グラフと逆伝播（Reverse-mode Automatic Differentiation）
-- [ ] 数値微分による勾配チェックテストの完備
+## Phase 1: モデルローダ & テンソル基盤
+- [ ] `.safetensors` バイナリパーサのフルスクラッチ実装（ゼロコピー mmap 対応）
+- [ ] `config.json` パーサ（Qwen2.5 / DeepSeek-R1-Distill-Qwen 互換パラメータ読み込み）
+- [ ] 基本テンソル演算（F32 / BF16 / FP16 変換、行列積 `matmul`、要素演算、Softmax、SiLU）
+- [ ] 単体テストによる数値精度検証
 
 ## Phase 2: トークナイザ（BPE）
-- [ ] バイトレベル BPE（Byte-Pair Encoding）の学習・エンコード・デコード実装
-- [ ] 日本語・英語混在テキストでの語彙構築と往復整合性テスト
+- [ ] Hugging Face `tokenizer.json`（バイトレベル BPE）のフルスクラッチ実装
+- [ ] チャットテンプレート（ChatML / Qwen 形式・`<think>` タグ対応）の実装
+- [ ] 日本語・英語・コード混在テキストでのエンコード／デコード往復テスト
 
-## Phase 3: 最小 LLM（Decoder-only Transformer）
-- [ ] Embedding / Positional Encoding（RoPE）
-- [ ] RMSNorm / LayerNorm
-- [ ] Multi-Head Self-Attention（Causal Mask / KV Cache 設計）
-- [ ] Feed-Forward Network（SwiGLU）
-- [ ] Cross-Entropy Loss / AdamW オプティマイザ / LR スケジューラ
-- [ ] 小規模コーパスでの学習・テキスト生成の動作確認
+## Phase 3: Transformer 推論エンジン（1.5B〜3B 稼働）
+- [ ] RMSNorm
+- [ ] RoPE（Rotary Position Embedding）
+- [ ] Grouped-Query Attention（GQA）＋ KV Cache
+- [ ] SwiGLU Feed-Forward Network
+- [ ] サンプリング（Greedy / Temperature / Top-k / Top-p）
+- [ ] **マイルストーン**：Qwen 1.5B / DeepSeek-R1-Distill-Qwen-1.5B の `.safetensors` を自作 Rust エンジンで読み込み、日本語・英語で応答生成する
+- [ ] Gemini からの入力連携インターフェース（CLI / stdin・JSON I/O）の整備
 
-## Phase 4: ハードウェア最適化（Mac M4 + Mac Intel）
-- [ ] 計算バックエンドのトレイト抽象化
-- [ ] CPU 最適化（キャッシュブロッキング、並列化、NEON / AVX SIMD）
+## Phase 4: 量子化 & ハードウェア高速化（7B〜14B 即戦力化）
+- [ ] 4bit / 8bit 量子化フォーマット（GGUF または独自量子化）のデコーダ＆量子化行列積実装
+- [ ] CPU 並列化・SIMD（Apple Silicon NEON / Intel AVX）最適化
 - [ ] macOS Accelerate（BLAS）および Apple Silicon Metal コンピュートシェーダ検討・実装
-- [ ] M4 / Intel 2 台構成での役割分担（データ前処理・評価・分散学習実験）
+- [ ] **マイルストーン**：Mac M4（16GB）上で 7B クラスモデルを実用速度で常時稼働させる
+- [ ] Intel Mac との役割分担・クロスアーキテクチャ動作検証
 
-## Phase 5: スケールアップ & 評価
-- [ ] チェックポイント保存・再開（独自または標準バイナリ形式）
-- [ ] 推論最適化（KV Cache・量子化検討）
-- [ ] 学習ログ可視化・パープレキシティ評価
+## Phase 5: 独自化 & 将来拡張
+- [ ] ローカル HTTP API サーバー化（Gemini / 外部エージェントからの呼び出し対応）
+- [ ] LoRA / 追加学習（逆伝播エンジン追加）による独自モデルの育成
+- [ ] ハードウェア刷新後：ゼロからの事前学習（Pretraining from scratch）への拡張

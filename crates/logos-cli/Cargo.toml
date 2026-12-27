@@ -1,0 +1,14 @@
+[package]
+name = "logos-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI entrypoint for logos-llm (designed for human and Gemini-driven I/O)"
+
+[[bin]]
+name = "logos"
+path = "src/main.rs"
+
+[dependencies]
+logos-core = { path = "../logos-core" }

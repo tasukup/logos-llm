@@ -1,0 +1,9 @@
+[package]
+name = "logos-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Full-scratch Rust LLM core engine (tensors, safetensors loader, tokenizer, transformer)"
+
+[dependencies]
