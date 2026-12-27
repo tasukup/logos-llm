@@ -60,22 +60,26 @@ pub struct TransformerLayer {
     pub down_proj: Bf16Matrix,
 }
 
-/// Complete Qwen2 / DeepSeek-R1-Distill-Qwen model loaded in memory.
+/// Complete or layer-sharded Qwen2 / DeepSeek-R1-Distill-Qwen model loaded in memory.
 pub struct Qwen2Model {
     pub config: ModelConfig,
-    pub embed_tokens: Bf16Matrix,
+    /// Inclusive start layer index held by this node.
+    pub start_layer: usize,
+    /// Exclusive end layer index held by this node.
+    pub end_layer: usize,
+    pub embed_tokens: Option<Bf16Matrix>,
     pub layers: Vec<TransformerLayer>,
-    pub final_norm: Vec<f32>,
+    pub final_norm: Option<Vec<f32>>,
     /// Separate `lm_head` weight when `tie_word_embeddings` is `false`.
     pub lm_head: Option<Bf16Matrix>,
     pub num_threads: usize,
 }
 
-/// Incremental Key-Value cache for autoregressive decoding.
+/// Incremental Key-Value cache for autoregressive decoding (scoped to locally held layers).
 pub struct KvCache {
-    /// Per-layer cached keys: `k[layer]` has length `seq_len * kv_dim`.
+    /// Per-local-layer cached keys: `k[local_layer]` has length `seq_len * kv_dim`.
     pub k: Vec<Vec<f32>>,
-    /// Per-layer cached values: `v[layer]` has length `seq_len * kv_dim`.
+    /// Per-local-layer cached values: `v[local_layer]` has length `seq_len * kv_dim`.
     pub v: Vec<Vec<f32>>,
     pub kv_dim: usize,
     pub seq_len: usize,
@@ -83,11 +87,14 @@ pub struct KvCache {
 
 impl KvCache {
     pub fn new(config: &ModelConfig) -> Self {
+        Self::for_layers(config, config.num_hidden_layers)
+    }
+
+    pub fn for_layers(config: &ModelConfig, num_local_layers: usize) -> Self {
         let kv_dim = config.num_key_value_heads * config.head_dim();
-        let n_layers = config.num_hidden_layers;
         Self {
-            k: (0..n_layers).map(|_| Vec::new()).collect(),
-            v: (0..n_layers).map(|_| Vec::new()).collect(),
+            k: (0..num_local_layers).map(|_| Vec::new()).collect(),
+            v: (0..num_local_layers).map(|_| Vec::new()).collect(),
             kv_dim,
             seq_len: 0,
         }
@@ -140,11 +147,30 @@ impl ScratchBuffers {
 }
 
 impl Qwen2Model {
-    /// Loads a Qwen2 / DeepSeek-R1-Distill-Qwen model from a directory containing
-    /// `config.json` and `model.safetensors`.
+    /// Loads all layers of a Qwen2 / DeepSeek-R1-Distill-Qwen model from a directory.
     pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
+        let config = ModelConfig::from_file(dir.as_ref().join("config.json"))?;
+        Self::load_layer_range(dir, 0, config.num_hidden_layers, true, true)
+    }
+
+    /// Loads only layers `[start_layer..end_layer)` (and optionally embeddings / lm_head)
+    /// for distributed Pipeline Parallelism across multiple machines.
+    pub fn load_layer_range(
+        dir: impl AsRef<Path>,
+        start_layer: usize,
+        end_layer: usize,
+        load_embed: bool,
+        load_head: bool,
+    ) -> Result<Self, String> {
         let dir = dir.as_ref();
         let config = ModelConfig::from_file(dir.join("config.json"))?;
+        if start_layer > end_layer || end_layer > config.num_hidden_layers {
+            return Err(format!(
+                "invalid layer range {start_layer}..{end_layer} for model with {} layers",
+                config.num_hidden_layers
+            ));
+        }
+
         let sf = SafetensorsFile::open(dir.join("model.safetensors"))?;
         let mut file = sf.open_file()?;
 
@@ -169,16 +195,24 @@ impl Qwen2Model {
                 }
             };
 
-        let embed_tokens = load_mat(&mut file, "model.embed_tokens.weight")?;
-        let final_norm = load_vec(&mut file, "model.norm.weight")?;
-        let lm_head = if !config.tie_word_embeddings && sf.contains("lm_head.weight") {
+        let embed_tokens = if load_embed || (load_head && config.tie_word_embeddings) {
+            Some(load_mat(&mut file, "model.embed_tokens.weight")?)
+        } else {
+            None
+        };
+        let final_norm = if load_head {
+            Some(load_vec(&mut file, "model.norm.weight")?)
+        } else {
+            None
+        };
+        let lm_head = if load_head && !config.tie_word_embeddings && sf.contains("lm_head.weight") {
             Some(load_mat(&mut file, "lm_head.weight")?)
         } else {
             None
         };
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for i in 0..config.num_hidden_layers {
+        let mut layers = Vec::with_capacity(end_layer - start_layer);
+        for i in start_layer..end_layer {
             let p = format!("model.layers.{i}");
             layers.push(TransformerLayer {
                 input_layernorm: load_vec(&mut file, &format!("{p}.input_layernorm.weight"))?,
@@ -205,6 +239,8 @@ impl Qwen2Model {
 
         Ok(Self {
             config,
+            start_layer,
+            end_layer,
             embed_tokens,
             layers,
             final_norm,
@@ -213,40 +249,43 @@ impl Qwen2Model {
         })
     }
 
-    /// Runs a single token through all Transformer layers, updating `cache`.
-    /// When `compute_logits` is `false` (during prompt prefill), skips the expensive `lm_head`.
-    pub fn forward_token(
-        &self,
-        token_id: u32,
-        cache: &mut KvCache,
-        buf: &mut ScratchBuffers,
-        compute_logits: bool,
-    ) -> Result<(), String> {
-        let cfg = &self.config;
+    /// Embeds `token_id` into `buf.x`.
+    pub fn embed_token(&self, token_id: u32, buf: &mut ScratchBuffers) -> Result<(), String> {
+        let embed = self
+            .embed_tokens
+            .as_ref()
+            .ok_or("embed_tokens not loaded on this node")?;
         let tok = token_id as usize;
-        if tok >= self.embed_tokens.rows {
+        if tok >= embed.rows {
             return Err(format!(
                 "token_id {tok} out of range (vocab_size={})",
-                self.embed_tokens.rows
+                embed.rows
             ));
         }
+        embed.copy_row_f32(tok, &mut buf.x);
+        Ok(())
+    }
 
-        let pos = cache.seq_len;
+    /// Runs `buf.x` through all locally held Transformer layers at sequence position `pos`,
+    /// updating `cache` in-place.
+    pub fn forward_local_layers(
+        &self,
+        pos: usize,
+        cache: &mut KvCache,
+        buf: &mut ScratchBuffers,
+    ) -> Result<(), String> {
+        let cfg = &self.config;
         let head_dim = cfg.head_dim();
         let n_heads = cfg.num_attention_heads;
         let n_kv_heads = cfg.num_key_value_heads;
         let gqa_group = cfg.gqa_group_size();
         let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
 
-        // 1. Token embedding lookup
-        self.embed_tokens.copy_row_f32(tok, &mut buf.x);
-
-        // 2. Transformer blocks
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            // 2a. Pre-attention RMSNorm
+        for (local_idx, layer) in self.layers.iter().enumerate() {
+            // Pre-attention RMSNorm
             rms_norm(&buf.x, &layer.input_layernorm, cfg.rms_norm_eps, &mut buf.x_norm);
 
-            // 2b. Q, K, V projections
+            // Q, K, V projections
             matvec_bf16(
                 &layer.q_proj,
                 layer.q_bias.as_deref(),
@@ -269,19 +308,19 @@ impl Qwen2Model {
                 self.num_threads,
             );
 
-            // 2c. Apply split-half RoPE to Q and K
+            // Split-half RoPE
             apply_rope(&mut buf.q, n_heads, head_dim, pos, cfg.rope_theta);
             apply_rope(&mut buf.k, n_kv_heads, head_dim, pos, cfg.rope_theta);
 
-            // 2d. Append K, V to cache
-            cache.k[layer_idx].extend_from_slice(&buf.k);
-            cache.v[layer_idx].extend_from_slice(&buf.v);
+            // Append K, V to local cache
+            cache.k[local_idx].extend_from_slice(&buf.k);
+            cache.v[local_idx].extend_from_slice(&buf.v);
 
-            // 2e. Grouped-Query Attention (GQA)
+            // Grouped-Query Attention (GQA)
             let seq_len = pos + 1;
             buf.scores.resize(seq_len, 0.0);
-            let k_cache = &cache.k[layer_idx];
-            let v_cache = &cache.v[layer_idx];
+            let k_cache = &cache.k[local_idx];
+            let v_cache = &cache.v[local_idx];
             let kv_dim = cache.kv_dim;
 
             for h in 0..n_heads {
@@ -307,13 +346,13 @@ impl Qwen2Model {
                 }
             }
 
-            // 2f. Output projection + residual add
+            // Output projection + residual add
             matvec_bf16(&layer.o_proj, None, &buf.attn_out, &mut buf.proj_out, self.num_threads);
             for (dst, &src) in buf.x.iter_mut().zip(buf.proj_out.iter()) {
                 *dst += src;
             }
 
-            // 2g. Post-attention RMSNorm + SwiGLU MLP
+            // Post-attention RMSNorm + SwiGLU MLP
             rms_norm(
                 &buf.x,
                 &layer.post_attention_layernorm,
@@ -335,15 +374,41 @@ impl Qwen2Model {
             }
         }
 
-        cache.seq_len += 1;
+        cache.seq_len = pos + 1;
+        Ok(())
+    }
 
-        // 3. Final RMSNorm + LM Head (only when logits are needed)
+    /// Applies final RMSNorm and LM Head to `buf.x`, writing vocabulary logits into `buf.logits`.
+    pub fn compute_logits(&self, buf: &mut ScratchBuffers) -> Result<(), String> {
+        let final_norm = self
+            .final_norm
+            .as_ref()
+            .ok_or("final_norm not loaded on this node")?;
+        let head = self
+            .lm_head
+            .as_ref()
+            .or(self.embed_tokens.as_ref())
+            .ok_or("lm_head / embed_tokens not loaded on this node")?;
+
+        rms_norm(&buf.x, final_norm, self.config.rms_norm_eps, &mut buf.x_norm);
+        matvec_bf16(head, None, &buf.x_norm, &mut buf.logits, self.num_threads);
+        Ok(())
+    }
+
+    /// Runs a single token through all Transformer layers locally (single-node convenience).
+    pub fn forward_token(
+        &self,
+        token_id: u32,
+        cache: &mut KvCache,
+        buf: &mut ScratchBuffers,
+        compute_logits: bool,
+    ) -> Result<(), String> {
+        let pos = cache.seq_len;
+        self.embed_token(token_id, buf)?;
+        self.forward_local_layers(pos, cache, buf)?;
         if compute_logits {
-            rms_norm(&buf.x, &self.final_norm, cfg.rms_norm_eps, &mut buf.x_norm);
-            let head = self.lm_head.as_ref().unwrap_or(&self.embed_tokens);
-            matvec_bf16(head, None, &buf.x_norm, &mut buf.logits, self.num_threads);
+            self.compute_logits(buf)?;
         }
-
         Ok(())
     }
 }

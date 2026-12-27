@@ -11,6 +11,8 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Instant;
 
+use logos_core::config::ModelConfig;
+use logos_core::distributed::WorkerClient;
 use logos_core::json::{self, JsonValue};
 use logos_core::model::{KvCache, Qwen2Model, Sampler, ScratchBuffers};
 use logos_core::tokenizer::Tokenizer;
@@ -22,18 +24,37 @@ struct ServerState {
     tokenizer: Tokenizer,
     cache: KvCache,
     buf: ScratchBuffers,
+    worker: Option<WorkerClient>,
 }
 
-pub fn run_server(model_dir: &Path, bind: &str, port: u16) -> Result<(), String> {
+pub fn run_server(
+    model_dir: &Path,
+    bind: &str,
+    port: u16,
+    worker_addr: Option<&str>,
+    split_layer: Option<usize>,
+) -> Result<(), String> {
     let t0 = Instant::now();
     eprintln!("[logos] loading tokenizer & model from {}...", model_dir.display());
     let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
-    let model = Qwen2Model::load_from_dir(model_dir)?;
-    let cache = KvCache::new(&model.config);
+
+    let (model, worker) = if let Some(w_addr) = worker_addr {
+        let cfg = ModelConfig::from_file(model_dir.join("config.json"))?;
+        let split = split_layer.unwrap_or(cfg.num_hidden_layers * 2 / 3);
+        let worker = WorkerClient::connect(w_addr)?;
+        eprintln!("[logos] connected to worker {w_addr}: {}", worker.info);
+        let model = Qwen2Model::load_layer_range(model_dir, 0, split, true, true)?;
+        (model, Some(worker))
+    } else {
+        (Qwen2Model::load_from_dir(model_dir)?, None)
+    };
+
+    let cache = KvCache::for_layers(&model.config, model.layers.len());
     let buf = ScratchBuffers::new(&model.config);
     eprintln!(
-        "[logos] loaded {} layers ({} threads) in {:.2}s",
-        model.config.num_hidden_layers,
+        "[logos] loaded local layers {}..{} ({} threads) in {:.2}s",
+        model.start_layer,
+        model.end_layer,
         model.num_threads,
         t0.elapsed().as_secs_f64()
     );
@@ -43,6 +64,7 @@ pub fn run_server(model_dir: &Path, bind: &str, port: u16) -> Result<(), String>
         tokenizer,
         cache,
         buf,
+        worker,
     };
 
     let addr = format!("{bind}:{port}");
@@ -115,16 +137,23 @@ fn handle_connection(mut stream: TcpStream, state: &mut ServerState) -> Result<(
         }
         ("GET", "/api/info") => {
             let cfg = &state.model.config;
+            let worker_field = match &state.worker {
+                Some(w) => format!("\"{}\"", json_escape(&format!("{} ({})", w.addr, w.info))),
+                None => "null".to_string(),
+            };
             let json = format!(
-                "{{\"runtime\":\"{}\",\"model_type\":\"{}\",\"num_hidden_layers\":{},\"hidden_size\":{},\"num_attention_heads\":{},\"num_key_value_heads\":{},\"vocab_size\":{},\"num_threads\":{}}}",
+                "{{\"runtime\":\"{}\",\"model_type\":\"{}\",\"local_layers\":\"{}..{}\",\"num_hidden_layers\":{},\"hidden_size\":{},\"num_attention_heads\":{},\"num_key_value_heads\":{},\"vocab_size\":{},\"num_threads\":{},\"worker\":{}}}",
                 json_escape(&logos_core::runtime_info()),
                 json_escape(&cfg.model_type),
+                state.model.start_layer,
+                state.model.end_layer,
                 cfg.num_hidden_layers,
                 cfg.hidden_size,
                 cfg.num_attention_heads,
                 cfg.num_key_value_heads,
                 cfg.vocab_size,
                 state.model.num_threads,
+                worker_field,
             );
             write_http_response(&mut stream, "200 OK", "application/json", &json)
         }
@@ -178,14 +207,19 @@ fn handle_sse_generate(
 
     let full_prompt = Tokenizer::format_deepseek_r1_prompt(system, prompt);
     let prompt_ids = state.tokenizer.encode(&full_prompt);
-    state.cache.clear();
+    clear_all_caches(state)?;
 
     let t_prefill = Instant::now();
     for (idx, &tok) in prompt_ids.iter().enumerate() {
         let is_last = idx + 1 == prompt_ids.len();
-        state
-            .model
-            .forward_token(tok, &mut state.cache, &mut state.buf, is_last)?;
+        forward_step(
+            &state.model,
+            &mut state.cache,
+            &mut state.buf,
+            state.worker.as_mut(),
+            tok,
+            is_last,
+        )?;
     }
     let prefill_tps = prompt_ids.len() as f64 / t_prefill.elapsed().as_secs_f64().max(1e-6);
 
@@ -215,9 +249,14 @@ fn handle_sse_generate(
         if generated >= max_tokens {
             break;
         }
-        state
-            .model
-            .forward_token(next_tok, &mut state.cache, &mut state.buf, true)?;
+        forward_step(
+            &state.model,
+            &mut state.cache,
+            &mut state.buf,
+            state.worker.as_mut(),
+            next_tok,
+            true,
+        )?;
         next_tok = sampler.sample(&state.buf.logits);
     }
 
@@ -290,13 +329,18 @@ fn handle_chat_completions(
         &user_joined,
     );
     let prompt_ids = state.tokenizer.encode(&full_prompt);
-    state.cache.clear();
+    clear_all_caches(state)?;
 
     for (idx, &tok) in prompt_ids.iter().enumerate() {
         let is_last = idx + 1 == prompt_ids.len();
-        state
-            .model
-            .forward_token(tok, &mut state.cache, &mut state.buf, is_last)?;
+        forward_step(
+            &state.model,
+            &mut state.cache,
+            &mut state.buf,
+            state.worker.as_mut(),
+            tok,
+            is_last,
+        )?;
     }
 
     let mut sampler = Sampler::new(temperature, top_p, 42);
@@ -315,9 +359,14 @@ fn handle_chat_completions(
         if generated >= max_tokens {
             break;
         }
-        state
-            .model
-            .forward_token(next_tok, &mut state.cache, &mut state.buf, true)?;
+        forward_step(
+            &state.model,
+            &mut state.cache,
+            &mut state.buf,
+            state.worker.as_mut(),
+            next_tok,
+            true,
+        )?;
         next_tok = sampler.sample(&state.buf.logits);
     }
     out.push_str(&decoder.finish());
@@ -330,6 +379,34 @@ fn handle_chat_completions(
         prompt_ids.len() + generated
     );
     write_http_response(stream, "200 OK", "application/json", &resp)
+}
+
+fn clear_all_caches(state: &mut ServerState) -> Result<(), String> {
+    state.cache.clear();
+    if let Some(worker) = state.worker.as_mut() {
+        worker.clear_cache()?;
+    }
+    Ok(())
+}
+
+fn forward_step(
+    model: &Qwen2Model,
+    cache: &mut KvCache,
+    buf: &mut ScratchBuffers,
+    worker: Option<&mut WorkerClient>,
+    token_id: u32,
+    compute_logits: bool,
+) -> Result<(), String> {
+    let pos = cache.seq_len;
+    model.embed_token(token_id, buf)?;
+    model.forward_local_layers(pos, cache, buf)?;
+    if let Some(w) = worker {
+        w.forward(pos, &mut buf.x)?;
+    }
+    if compute_logits {
+        model.compute_logits(buf)?;
+    }
+    Ok(())
 }
 
 fn write_http_response(

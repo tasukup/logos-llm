@@ -1,6 +1,7 @@
 //! `logos-core`: Full-scratch Rust LLM engine with zero external ML framework dependencies.
 
 pub mod config;
+pub mod distributed;
 pub mod json;
 pub mod model;
 pub mod safetensors;

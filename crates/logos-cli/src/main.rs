@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use logos_core::config::ModelConfig;
+use logos_core::distributed::{self, WorkerClient};
 use logos_core::model::{KvCache, Qwen2Model, Sampler, ScratchBuffers};
 use logos_core::safetensors::SafetensorsFile;
 use logos_core::tokenizer::Tokenizer;
@@ -68,6 +69,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("worker") => {
+            if let Err(err) = cmd_worker(&args[2..]) {
+                eprintln!("worker failed: {err}");
+                std::process::exit(1);
+            }
+        }
         _ => {
             println!("{}", logos_core::runtime_info());
             println!("Usage:");
@@ -75,23 +82,81 @@ fn main() {
             println!("  logos --stdin");
             println!("  logos inspect <model.safetensors | config.json>");
             println!("  logos tokenize <tokenizer.json> <text>");
-            println!("  logos generate <model_dir> <prompt> [--max-tokens N] [--temp T] [--raw]");
-            println!("  logos serve <model_dir> [--bind 127.0.0.1] [--port 8080]");
+            println!("  logos generate <model_dir> <prompt> [--max-tokens N] [--temp T] [--worker host:port --split K]");
+            println!("  logos serve <model_dir> [--bind 127.0.0.1] [--port 8080] [--worker host:port --split K]");
+            println!("  logos worker <model_dir> --layers START..END [--bind 0.0.0.0] [--port 9000]");
         }
     }
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("Usage: logos serve <model_dir> [--bind 127.0.0.1] [--port 8080]".to_string());
+        return Err(
+            "Usage: logos serve <model_dir> [--bind 127.0.0.1] [--port 8080] [--worker host:port --split K]"
+                .to_string(),
+        );
     }
     let model_dir = Path::new(&args[0]);
     let mut bind = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
+    let mut worker: Option<String> = None;
+    let mut split: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--bind" => {
+                i += 1;
+                bind = args.get(i).ok_or("missing value for --bind")?.clone();
+            }
+            "--port" => {
+                i += 1;
+                port = args
+                    .get(i)
+                    .ok_or("missing value for --port")?
+                    .parse()
+                    .map_err(|_| "invalid --port")?;
+            }
+            "--worker" => {
+                i += 1;
+                worker = Some(args.get(i).ok_or("missing value for --worker")?.clone());
+            }
+            "--split" => {
+                i += 1;
+                split = Some(
+                    args.get(i)
+                        .ok_or("missing value for --split")?
+                        .parse()
+                        .map_err(|_| "invalid --split")?,
+                );
+            }
+            other => return Err(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    server::run_server(model_dir, &bind, port, worker.as_deref(), split)
+}
+
+fn cmd_worker(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "Usage: logos worker <model_dir> --layers START..END [--bind 0.0.0.0] [--port 9000]"
+                .to_string(),
+        );
+    }
+    let model_dir = Path::new(&args[0]);
+    let mut bind = "0.0.0.0".to_string();
+    let mut port: u16 = 9000;
+    let mut layers_spec: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--layers" => {
+                i += 1;
+                layers_spec = Some(args.get(i).ok_or("missing value for --layers")?.clone());
+            }
             "--bind" => {
                 i += 1;
                 bind = args.get(i).ok_or("missing value for --bind")?.clone();
@@ -109,7 +174,32 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    server::run_server(model_dir, &bind, port)
+    let cfg = ModelConfig::from_file(model_dir.join("config.json"))?;
+    let (start, end) = if let Some(spec) = layers_spec {
+        let (s, e) = spec
+            .split_once("..")
+            .ok_or("invalid --layers format, expected START..END")?;
+        (
+            s.parse::<usize>().map_err(|_| "invalid start layer")?,
+            e.parse::<usize>().map_err(|_| "invalid end layer")?,
+        )
+    } else {
+        (cfg.num_hidden_layers * 2 / 3, cfg.num_hidden_layers)
+    };
+
+    let t0 = Instant::now();
+    eprintln!(
+        "[logos-worker] loading layers {start}..{end} from {}...",
+        model_dir.display()
+    );
+    let model = Qwen2Model::load_layer_range(model_dir, start, end, false, false)?;
+    eprintln!(
+        "[logos-worker] loaded {} layers ({} threads) in {:.2}s",
+        model.layers.len(),
+        model.num_threads,
+        t0.elapsed().as_secs_f64()
+    );
+    distributed::run_worker_server(&model, &bind, port)
 }
 
 fn cmd_generate(args: &[String]) -> Result<(), String> {
@@ -126,6 +216,8 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let mut temperature: f32 = 0.0;
     let mut top_p: f32 = 0.95;
     let mut raw_prompt = false;
+    let mut worker_addr: Option<String> = None;
+    let mut split_layer: Option<usize> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -157,6 +249,19 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
             "--raw" => {
                 raw_prompt = true;
             }
+            "--worker" => {
+                i += 1;
+                worker_addr = Some(args.get(i).ok_or("missing value for --worker")?.clone());
+            }
+            "--split" => {
+                i += 1;
+                split_layer = Some(
+                    args.get(i)
+                        .ok_or("missing value for --split")?
+                        .parse()
+                        .map_err(|_| "invalid --split")?,
+                );
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -165,11 +270,20 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     eprintln!("[logos] loading tokenizer & model from {}...", model_dir.display());
     let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
-    let model = Qwen2Model::load_from_dir(model_dir)?;
+    let (model, mut worker) = if let Some(w_addr) = worker_addr.as_deref() {
+        let cfg = ModelConfig::from_file(model_dir.join("config.json"))?;
+        let split = split_layer.unwrap_or(cfg.num_hidden_layers * 2 / 3);
+        let w = WorkerClient::connect(w_addr)?;
+        eprintln!("[logos] connected to worker {w_addr}: {}", w.info);
+        let m = Qwen2Model::load_layer_range(model_dir, 0, split, true, true)?;
+        (m, Some(w))
+    } else {
+        (Qwen2Model::load_from_dir(model_dir)?, None)
+    };
     let load_secs = t0.elapsed().as_secs_f64();
     eprintln!(
-        "[logos] loaded {} layers ({} threads) in {:.2}s",
-        model.config.num_hidden_layers, model.num_threads, load_secs
+        "[logos] loaded local layers {}..{} ({} threads) in {:.2}s",
+        model.start_layer, model.end_layer, model.num_threads, load_secs
     );
 
     let full_prompt = if raw_prompt {
@@ -182,8 +296,11 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         return Err("prompt encoded to 0 tokens".to_string());
     }
 
-    let mut cache = KvCache::new(&model.config);
+    let mut cache = KvCache::for_layers(&model.config, model.layers.len());
     let mut buf = ScratchBuffers::new(&model.config);
+    if let Some(w) = worker.as_mut() {
+        w.clear_cache()?;
+    }
     let mut sampler = Sampler::new(temperature, top_p, 42);
     let eos_id = model.config.eos_token_id.unwrap_or(151643);
 
@@ -191,7 +308,15 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let t_prefill = Instant::now();
     for (idx, &tok) in prompt_ids.iter().enumerate() {
         let is_last = idx + 1 == prompt_ids.len();
-        model.forward_token(tok, &mut cache, &mut buf, is_last)?;
+        let pos = cache.seq_len;
+        model.embed_token(tok, &mut buf)?;
+        model.forward_local_layers(pos, &mut cache, &mut buf)?;
+        if let Some(w) = worker.as_mut() {
+            w.forward(pos, &mut buf.x)?;
+        }
+        if is_last {
+            model.compute_logits(&mut buf)?;
+        }
     }
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
     let prefill_tps = prompt_ids.len() as f64 / prefill_secs.max(1e-6);
@@ -221,7 +346,13 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
         if generated >= max_tokens {
             break;
         }
-        model.forward_token(next_tok, &mut cache, &mut buf, true)?;
+        let pos = cache.seq_len;
+        model.embed_token(next_tok, &mut buf)?;
+        model.forward_local_layers(pos, &mut cache, &mut buf)?;
+        if let Some(w) = worker.as_mut() {
+            w.forward(pos, &mut buf.x)?;
+        }
+        model.compute_logits(&mut buf)?;
         next_tok = sampler.sample(&buf.logits);
     }
 
