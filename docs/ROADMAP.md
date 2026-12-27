@@ -1,12 +1,13 @@
 # Roadmap — logos-llm
 
-外部 ML フレームワークを使わず、Rust でゼロから LLM エンジンを構築し、**Qwen / DeepSeek-R1-Distill-Qwen 系のオープンウェイトを即戦力として動かす**ための段階的ロードマップです。  
-基本入力元として **Gemini からの連携入力** を想定し、早期からクリーンな入出力インターフェース（CLI / stdio / JSON / ローカル API）を整備します。
+外部 ML フレームワークを使わず、Rust でゼロから LLM エンジンを構築し、**Mac M4 + Intel Mac（`king@mini`）の 2 台の資源をフル活用して Qwen / DeepSeek-R1-Distill-Qwen 系を即戦力として動かす**ロードマップです。  
+基本入力元として **Gemini からの連携入力** を想定し、各フェーズの顛末と実測データは **Qiita** で詳細に公開します。
 
 ## Phase 0: 基盤整備
 - [x] リポジトリ構成・開発記録テンプレートの整備
-- [x] Rust ツールチェーン環境構築（Mac M4: `rustc 1.101.0` / Mac Intel は後日）
+- [x] Rust ツールチェーン環境構築（Mac M4: `rustc 1.101.0`）
 - [x] Cargo ワークスペース初期化・テスト基盤整備（`logos-core` / `logos-cli`）
+- [ ] Intel Mac（`king@mini`）のスペック計測・Rust 環境整備・クロス検証確認
 
 ## Phase 1: モデルローダ & テンソル基盤
 - [ ] `.safetensors` バイナリパーサのフルスクラッチ実装（ゼロコピー mmap 対応）
@@ -20,22 +21,23 @@
 - [ ] 日本語・英語・コード混在テキストでのエンコード／デコード往復テスト
 
 ## Phase 3: Transformer 推論エンジン（1.5B〜3B 稼働）
-- [ ] RMSNorm
-- [ ] RoPE（Rotary Position Embedding）
-- [ ] Grouped-Query Attention（GQA）＋ KV Cache
-- [ ] SwiGLU Feed-Forward Network
+- [ ] RMSNorm / RoPE / Grouped-Query Attention（GQA）＋ KV Cache / SwiGLU
 - [ ] サンプリング（Greedy / Temperature / Top-k / Top-p）
 - [ ] **マイルストーン**：Qwen 1.5B / DeepSeek-R1-Distill-Qwen-1.5B の `.safetensors` を自作 Rust エンジンで読み込み、日本語・英語で応答生成する
 - [ ] Gemini からの入力連携インターフェース（CLI / stdin・JSON I/O）の整備
 
-## Phase 4: 量子化 & ハードウェア高速化（7B〜14B 即戦力化）
-- [ ] 4bit / 8bit 量子化フォーマット（GGUF または独自量子化）のデコーダ＆量子化行列積実装
-- [ ] CPU 並列化・SIMD（Apple Silicon NEON / Intel AVX）最適化
-- [ ] macOS Accelerate（BLAS）および Apple Silicon Metal コンピュートシェーダ検討・実装
-- [ ] **マイルストーン**：Mac M4（16GB）上で 7B クラスモデルを実用速度で常時稼働させる
-- [ ] Intel Mac との役割分担・クロスアーキテクチャ動作検証
+## Phase 4: 量子化 & アーキテクチャ別最適化（M4 × `king@mini`）
+- [ ] 4bit / 8bit 量子化フォーマットのデコーダ＆量子化行列積実装
+- [ ] **Mac M4 最適化**：マルチスレッド、ARM NEON SIMD、Accelerate（BLAS）/ Metal コンピュートシェーダ
+- [ ] **Intel Mac (`king@mini`) 最適化**：マルチスレッド、x86_64 AVX2 / FMA SIMD、Accelerate（BLAS）
+- [ ] M4 vs `king@mini` の同一コードベース実測ベンチマーク比較（Qiita 公開用データ収集）
 
-## Phase 5: 独自化 & 将来拡張
-- [ ] ローカル HTTP API サーバー化（Gemini / 外部エージェントからの呼び出し対応）
+## Phase 5: 2 台フル活用・分散推論 & 役割分担（M4 × `king@mini`）
+- [ ] **分散推論（Pipeline Parallelism）**：Transformer の層（Layer 0..k / k..N）を Mac M4 と `king@mini` に分割配置し、自作 Rust TCP バイナリプロトコルで隠れ状態（Hidden States）を転送して 2 台合算メモリで大型モデルを駆動
+- [ ] **常駐ワーカー分業**：`king@mini` 側でのモデル倉庫・量子化変換バッチ・RAG/Embedding 検索サーバー・軽量補助モデル常駐
+- [ ] ローカル HTTP API サーバー化（Gemini からのシームレスな呼び出し対応）
+
+## Phase 6: 独自化・Qiita 発信完了 & 将来拡張
+- [ ] Qiita 連載記事の執筆・公開（全フェーズの顛末・コード・ベンチマーク・失敗談を含む）
 - [ ] LoRA / 追加学習（逆伝播エンジン追加）による独自モデルの育成
 - [ ] ハードウェア刷新後：ゼロからの事前学習（Pretraining from scratch）への拡張
