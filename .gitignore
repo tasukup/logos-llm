@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Datasets, checkpoints, and trained weights
+/data/
+/checkpoints/
+/models/
+*.bin
+*.safetensors
+*.gguf
+*.ckpt
+
+# Logs & temporary files
+*.log
+/tmp/
+
+# IDE / Editors
+.vscode/
+.idea/
+*.swp
+*.swo
