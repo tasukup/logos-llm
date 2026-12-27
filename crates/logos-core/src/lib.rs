@@ -5,6 +5,7 @@ pub mod distributed;
 pub mod json;
 pub mod model;
 pub mod safetensors;
+pub mod simd;
 pub mod tensor;
 pub mod tokenizer;
 

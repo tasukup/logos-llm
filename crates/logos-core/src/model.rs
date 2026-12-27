@@ -11,9 +11,8 @@ use std::thread;
 
 use crate::config::ModelConfig;
 use crate::safetensors::SafetensorsStore;
+use crate::simd::{dot_f32_fast, dot_q8_q8_row, quantize_x_q8, QUANT_BLOCK};
 use crate::tensor::bf16_to_f32;
-
-const QUANT_BLOCK: usize = 32;
 
 /// Weight storage / quantization mode for linear projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -760,23 +759,7 @@ fn apply_rope_cached(
 
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum0 = 0.0f32;
-    let mut sum1 = 0.0f32;
-    let mut sum2 = 0.0f32;
-    let mut sum3 = 0.0f32;
-    let (a4, a_rem) = a.as_chunks::<4>();
-    let (b4, b_rem) = b.as_chunks::<4>();
-    for (x, y) in a4.iter().zip(b4.iter()) {
-        sum0 += x[0] * y[0];
-        sum1 += x[1] * y[1];
-        sum2 += x[2] * y[2];
-        sum3 += x[3] * y[3];
-    }
-    let mut sum = (sum0 + sum1) + (sum2 + sum3);
-    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
-        sum += x * y;
-    }
-    sum
+    dot_f32_fast(a, b)
 }
 
 #[inline]
@@ -867,7 +850,8 @@ fn compute_rows_bf16(
     }
 }
 
-/// Parallel matrix-vector multiply for `Q8_0`.
+/// Parallel matrix-vector multiply for `Q8_0` using SIMD `Q8_0 x Q8_0` integer dot products
+/// (ARM64 NEON `SDOT` on Apple Silicon, `AVX2` `VPMADDUBSW` on Intel Haswell+).
 pub fn matvec_q8(
     mat: &Q8Matrix,
     bias: Option<&[f32]>,
@@ -875,17 +859,20 @@ pub fn matvec_q8(
     out: &mut [f32],
     num_threads: usize,
 ) {
+    let (x_scales, x_quants) = quantize_x_q8(x);
     let rows = mat.rows;
     if num_threads <= 1 || rows < 256 {
-        compute_rows_q8(mat, bias, x, out, 0);
+        compute_rows_q8(mat, bias, &x_scales, &x_quants, out, 0);
         return;
     }
     let threads = num_threads.min(rows);
     let chunk_rows = rows.div_ceil(threads);
     thread::scope(|s| {
+        let xs = &x_scales;
+        let xq = &x_quants;
         for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
             let start_row = chunk_idx * chunk_rows;
-            s.spawn(move || compute_rows_q8(mat, bias, x, out_chunk, start_row));
+            s.spawn(move || compute_rows_q8(mat, bias, xs, xq, out_chunk, start_row));
         }
     });
 }
@@ -894,28 +881,17 @@ pub fn matvec_q8(
 fn compute_rows_q8(
     mat: &Q8Matrix,
     bias: Option<&[f32]>,
-    x: &[f32],
+    x_scales: &[f32],
+    x_quants: &[i8],
     out_chunk: &mut [f32],
     start_row: usize,
 ) {
     let bpr = mat.blocks_per_row;
-    let cols = mat.cols;
     for (local_r, dst) in out_chunk.iter_mut().enumerate() {
         let r = start_row + local_r;
         let sc_row = &mat.scales[r * bpr..(r + 1) * bpr];
         let q_row = &mat.quants[r * bpr * QUANT_BLOCK..(r + 1) * bpr * QUANT_BLOCK];
-        let mut total = 0.0f32;
-        for (b, &scale) in sc_row.iter().enumerate() {
-            let c0 = b * QUANT_BLOCK;
-            let c1 = (c0 + QUANT_BLOCK).min(cols);
-            let q_blk = &q_row[c0..c1];
-            let x_blk = &x[c0..c1];
-            let mut acc = 0.0f32;
-            for (&q, &xv) in q_blk.iter().zip(x_blk.iter()) {
-                acc += (q as f32) * xv;
-            }
-            total += acc * scale;
-        }
+        let mut total = dot_q8_q8_row(sc_row, q_row, x_scales, x_quants);
         if let Some(b) = bias {
             total += b[r];
         }
