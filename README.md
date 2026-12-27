@@ -30,9 +30,10 @@ Rust による**完全フルスクラッチ（外部 ML フレームワーク不
 - [007: `Qwen2.5-7B-Instruct` 7B 分散稼働・Q8_0/Q4_0 量子化・Qiita ドラフト第1回完成](docs/devlog/007-qwen25-7b-distributed-and-quantization.md)（2026-12-27）
 - [008: NEON `SDOT` + AVX2 `VPMADDUBSW` + `Accelerate` FFI 爆速化（1.5B 30.5 tok/s / 7B 分散 3.39 tok/s）](docs/devlog/008-simd-sdot-avx2-accelerate-speedup.md)（2026-12-27）
 
-## Qiita 投稿計画
+## Qiita 公開記事
 
-記事構成・下書き管理は [docs/qiita/README.md](docs/qiita/README.md) を参照してください。
+- **第1回（公開済み）**：[外部クレート依存ゼロの Rust で LLM を自作し、Apple M4 と Intel Mac (Debian Linux) で LAN 分散推論した全記録](https://qiita.com/tasukup/items/d22fccb4a196e051c3a5)（2026-12-27）
+- 記事構成・下書き管理：[docs/qiita/README.md](docs/qiita/README.md)
 
 ## ロードマップ
 
