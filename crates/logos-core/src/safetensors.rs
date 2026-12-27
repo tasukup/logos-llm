@@ -287,6 +287,107 @@ impl SafetensorsFile {
     }
 }
 
+/// Multi-shard or single-file `.safetensors` store backed by a model directory.
+///
+/// Opens shard files lazily on demand so that Pipeline Parallelism nodes only
+/// touch the shard files containing their assigned layers.
+pub struct SafetensorsStore {
+    dir: PathBuf,
+    /// Optional mapping `tensor_name -> shard_filename` when loaded from `model.safetensors.index.json`.
+    weight_map: Option<BTreeMap<String, String>>,
+    /// Lazily opened shard handles (`filename -> (SafetensorsFile, File)`).
+    shards: BTreeMap<String, (SafetensorsFile, File)>,
+}
+
+impl SafetensorsStore {
+    /// Opens a model directory containing either `model.safetensors` or `model.safetensors.index.json`.
+    pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
+        let dir = dir.as_ref().to_path_buf();
+        let single = dir.join("model.safetensors");
+        if single.exists() {
+            let sf = SafetensorsFile::open(&single)?;
+            let file = sf.open_file()?;
+            let mut shards = BTreeMap::new();
+            shards.insert("model.safetensors".to_string(), (sf, file));
+            return Ok(Self {
+                dir,
+                weight_map: None,
+                shards,
+            });
+        }
+
+        let index_path = dir.join("model.safetensors.index.json");
+        if index_path.exists() {
+            let text = std::fs::read_to_string(&index_path)
+                .map_err(|e| format!("failed to read '{}': {e}", index_path.display()))?;
+            let root = json::parse(&text)?;
+            let wm_obj = root
+                .get("weight_map")
+                .and_then(JsonValue::as_object)
+                .ok_or("model.safetensors.index.json missing 'weight_map'")?;
+            let mut weight_map = BTreeMap::new();
+            for (k, v) in wm_obj {
+                let shard = v
+                    .as_str()
+                    .ok_or_else(|| format!("invalid shard filename for tensor '{k}'"))?;
+                weight_map.insert(k.clone(), shard.to_string());
+            }
+            return Ok(Self {
+                dir,
+                weight_map: Some(weight_map),
+                shards: BTreeMap::new(),
+            });
+        }
+
+        Err(format!(
+            "neither model.safetensors nor model.safetensors.index.json found in '{}'",
+            dir.display()
+        ))
+    }
+
+    /// Returns whether the store declares a tensor with `name`.
+    pub fn contains(&self, name: &str) -> bool {
+        if let Some(wm) = &self.weight_map {
+            wm.contains_key(name)
+        } else {
+            self.shards
+                .get("model.safetensors")
+                .is_some_and(|(sf, _)| sf.contains(name))
+        }
+    }
+
+    fn get_shard_mut(&mut self, tensor_name: &str) -> Result<&mut (SafetensorsFile, File), String> {
+        let shard_name = if let Some(wm) = &self.weight_map {
+            wm.get(tensor_name)
+                .cloned()
+                .ok_or_else(|| format!("tensor '{tensor_name}' not found in weight_map"))?
+        } else {
+            "model.safetensors".to_string()
+        };
+
+        if !self.shards.contains_key(&shard_name) {
+            let full_path = self.dir.join(&shard_name);
+            let sf = SafetensorsFile::open(&full_path)?;
+            let file = sf.open_file()?;
+            self.shards.insert(shard_name.clone(), (sf, file));
+        }
+
+        Ok(self.shards.get_mut(&shard_name).unwrap())
+    }
+
+    /// Loads a tensor as dense `f32` from whichever shard holds it.
+    pub fn load_tensor_f32(&mut self, name: &str) -> Result<Tensor, String> {
+        let (sf, file) = self.get_shard_mut(name)?;
+        sf.load_tensor_f32_with(file, name)
+    }
+
+    /// Loads a `BF16` tensor directly into `Vec<u16>` from whichever shard holds it.
+    pub fn load_tensor_bf16(&mut self, name: &str) -> Result<(Vec<usize>, Vec<u16>), String> {
+        let (sf, file) = self.get_shard_mut(name)?;
+        sf.load_tensor_bf16_with(file, name)
+    }
+}
+
 /// Decodes raw tensor payload bytes into an `f32` [`Tensor`].
 pub fn decode_raw_to_f32(info: &TensorInfo, raw: &[u8]) -> Result<Tensor, String> {
     let n = info.num_elements();

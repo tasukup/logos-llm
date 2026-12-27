@@ -334,6 +334,7 @@ Gemini 等の外部ツールからは POST /api/generate または POST /v1/chat
     const tempEl = document.getElementById('temperature');
     const toppEl = document.getElementById('top-p');
     let controller = null;
+    let chatFormat = 'deepseek_r1';
 
     tempEl.oninput = () => document.getElementById('temp-val').textContent = tempEl.value;
     toppEl.oninput = () => document.getElementById('topp-val').textContent = toppEl.value;
@@ -349,9 +350,12 @@ Gemini 等の外部ツールからは POST /api/generate または POST /v1/chat
       try {
         const res = await fetch('/api/info');
         const info = await res.json();
+        chatFormat = info.chat_format || 'deepseek_r1';
         let txt =
           `runtime: ${info.runtime}\n` +
           `model:   ${info.model_type} (${info.local_layers}/${info.num_hidden_layers}L)\n` +
+          `quant:   ${info.quant || 'bf16'} (${info.weight_mib || '?'} MiB)\n` +
+          `format:  ${chatFormat}\n` +
           `hidden:  ${info.hidden_size}\n` +
           `heads:   ${info.num_attention_heads}Q / ${info.num_key_value_heads}KV\n` +
           `vocab:   ${info.vocab_size}\n` +
@@ -377,12 +381,12 @@ Gemini 等の外部ツールからは POST /api/generate または POST /v1/chat
     function createAssistantMsg() {
       const div = document.createElement('div');
       div.className = 'msg assistant';
+      const thinkHtml = chatFormat === 'deepseek_r1'
+        ? `<details class="think-box" open><summary>🧠 思考プロセス (&lt;think&gt;)</summary><div class="think-content"></div></details>`
+        : '';
       div.innerHTML = `
         <div class="msg-role">logos-llm</div>
-        <details class="think-box" open>
-          <summary>🧠 思考プロセス (&lt;think&gt;)</summary>
-          <div class="think-content"></div>
-        </details>
+        ${thinkHtml}
         <div class="answer-content"></div>
         <div class="msg-stats"></div>
       `;
@@ -442,12 +446,16 @@ Gemini 等の外部ツールからは POST /api/generate または POST /v1/chat
               raw += evt.text;
               tokCount += 1;
               document.getElementById('m-tokens').textContent = tokCount;
-              const endIdx = raw.indexOf('</think>');
-              if (endIdx === -1) {
-                ui.thinkEl.textContent = raw;
+              if (ui.thinkEl) {
+                const endIdx = raw.indexOf('</think>');
+                if (endIdx === -1) {
+                  ui.thinkEl.textContent = raw;
+                } else {
+                  ui.thinkEl.textContent = raw.slice(0, endIdx).trim();
+                  ui.answerEl.textContent = raw.slice(endIdx + 8).trimStart();
+                }
               } else {
-                ui.thinkEl.textContent = raw.slice(0, endIdx).trim();
-                ui.answerEl.textContent = raw.slice(endIdx + 8).trimStart();
+                ui.answerEl.textContent = raw;
               }
               chat.scrollTop = chat.scrollHeight;
             } else if (evt.type === 'done') {

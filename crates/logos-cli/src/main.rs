@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use logos_core::config::ModelConfig;
 use logos_core::distributed::{self, WorkerClient};
-use logos_core::model::{KvCache, Qwen2Model, Sampler, ScratchBuffers};
+use logos_core::model::{KvCache, QuantMode, Qwen2Model, Sampler, ScratchBuffers};
 use logos_core::safetensors::SafetensorsFile;
 use logos_core::tokenizer::Tokenizer;
 
@@ -101,6 +101,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut port: u16 = 8080;
     let mut worker: Option<String> = None;
     let mut split: Option<usize> = None;
+    let mut quant = QuantMode::Bf16;
 
     let mut i = 1;
     while i < args.len() {
@@ -130,12 +131,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --split")?,
                 );
             }
+            "--quant" => {
+                i += 1;
+                quant = QuantMode::parse(args.get(i).ok_or("missing value for --quant")?)?;
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
     }
 
-    server::run_server(model_dir, &bind, port, worker.as_deref(), split)
+    server::run_server(model_dir, &bind, port, worker.as_deref(), split, quant)
 }
 
 fn cmd_worker(args: &[String]) -> Result<(), String> {
@@ -149,6 +154,7 @@ fn cmd_worker(args: &[String]) -> Result<(), String> {
     let mut bind = "0.0.0.0".to_string();
     let mut port: u16 = 9000;
     let mut layers_spec: Option<String> = None;
+    let mut quant = QuantMode::Bf16;
 
     let mut i = 1;
     while i < args.len() {
@@ -169,6 +175,10 @@ fn cmd_worker(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --port")?;
             }
+            "--quant" => {
+                i += 1;
+                quant = QuantMode::parse(args.get(i).ok_or("missing value for --quant")?)?;
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -184,18 +194,21 @@ fn cmd_worker(args: &[String]) -> Result<(), String> {
             e.parse::<usize>().map_err(|_| "invalid end layer")?,
         )
     } else {
-        (cfg.num_hidden_layers * 2 / 3, cfg.num_hidden_layers)
+        (cfg.num_hidden_layers / 2, cfg.num_hidden_layers)
     };
 
     let t0 = Instant::now();
     eprintln!(
-        "[logos-worker] loading layers {start}..{end} from {}...",
+        "[logos-worker] loading layers {start}..{end} ({}) from {}...",
+        quant.as_str(),
         model_dir.display()
     );
-    let model = Qwen2Model::load_layer_range(model_dir, start, end, false, false)?;
+    let model = Qwen2Model::load_layer_range_with_quant(model_dir, start, end, false, false, quant)?;
     eprintln!(
-        "[logos-worker] loaded {} layers ({} threads) in {:.2}s",
+        "[logos-worker] loaded {} layers ({}, {:.0} MiB, {} threads) in {:.2}s",
         model.layers.len(),
+        model.quant.as_str(),
+        model.weight_memory_mib(),
         model.num_threads,
         t0.elapsed().as_secs_f64()
     );
@@ -218,6 +231,7 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let mut raw_prompt = false;
     let mut worker_addr: Option<String> = None;
     let mut split_layer: Option<usize> = None;
+    let mut quant = QuantMode::Bf16;
 
     let mut i = 2;
     while i < args.len() {
@@ -262,34 +276,47 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "invalid --split")?,
                 );
             }
+            "--quant" => {
+                i += 1;
+                quant = QuantMode::parse(args.get(i).ok_or("missing value for --quant")?)?;
+            }
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
     }
 
     let t0 = Instant::now();
-    eprintln!("[logos] loading tokenizer & model from {}...", model_dir.display());
+    eprintln!(
+        "[logos] loading tokenizer & model ({}) from {}...",
+        quant.as_str(),
+        model_dir.display()
+    );
     let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
     let (model, mut worker) = if let Some(w_addr) = worker_addr.as_deref() {
         let cfg = ModelConfig::from_file(model_dir.join("config.json"))?;
-        let split = split_layer.unwrap_or(cfg.num_hidden_layers * 2 / 3);
+        let split = split_layer.unwrap_or(cfg.num_hidden_layers / 2);
         let w = WorkerClient::connect(w_addr)?;
         eprintln!("[logos] connected to worker {w_addr}: {}", w.info);
-        let m = Qwen2Model::load_layer_range(model_dir, 0, split, true, true)?;
+        let m = Qwen2Model::load_layer_range_with_quant(model_dir, 0, split, true, true, quant)?;
         (m, Some(w))
     } else {
-        (Qwen2Model::load_from_dir(model_dir)?, None)
+        (Qwen2Model::load_from_dir_with_quant(model_dir, quant)?, None)
     };
     let load_secs = t0.elapsed().as_secs_f64();
     eprintln!(
-        "[logos] loaded local layers {}..{} ({} threads) in {:.2}s",
-        model.start_layer, model.end_layer, model.num_threads, load_secs
+        "[logos] loaded local layers {}..{} ({}, {:.0} MiB, {} threads) in {:.2}s",
+        model.start_layer,
+        model.end_layer,
+        model.quant.as_str(),
+        model.weight_memory_mib(),
+        model.num_threads,
+        load_secs
     );
 
     let full_prompt = if raw_prompt {
         prompt_arg.clone()
     } else {
-        Tokenizer::format_deepseek_r1_prompt(None, prompt_arg)
+        tokenizer.format_chat_prompt(None, prompt_arg)
     };
     let prompt_ids = tokenizer.encode(&full_prompt);
     if prompt_ids.is_empty() {
@@ -328,7 +355,9 @@ fn cmd_generate(args: &[String]) -> Result<(), String> {
     let mut generated = 0usize;
     let mut stdout = io::stdout();
 
-    if !raw_prompt {
+    if !raw_prompt
+        && tokenizer.detect_chat_format() == logos_core::tokenizer::ChatFormat::DeepSeekR1
+    {
         println!("<think>");
         let _ = stdout.flush();
     }

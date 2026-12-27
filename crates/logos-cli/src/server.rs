@@ -14,7 +14,7 @@ use std::time::Instant;
 use logos_core::config::ModelConfig;
 use logos_core::distributed::WorkerClient;
 use logos_core::json::{self, JsonValue};
-use logos_core::model::{KvCache, Qwen2Model, Sampler, ScratchBuffers};
+use logos_core::model::{KvCache, QuantMode, Qwen2Model, Sampler, ScratchBuffers};
 use logos_core::tokenizer::Tokenizer;
 
 const COCKPIT_HTML: &str = include_str!("cockpit.html");
@@ -33,28 +33,35 @@ pub fn run_server(
     port: u16,
     worker_addr: Option<&str>,
     split_layer: Option<usize>,
+    quant: QuantMode,
 ) -> Result<(), String> {
     let t0 = Instant::now();
-    eprintln!("[logos] loading tokenizer & model from {}...", model_dir.display());
+    eprintln!(
+        "[logos] loading tokenizer & model ({}) from {}...",
+        quant.as_str(),
+        model_dir.display()
+    );
     let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))?;
 
     let (model, worker) = if let Some(w_addr) = worker_addr {
         let cfg = ModelConfig::from_file(model_dir.join("config.json"))?;
-        let split = split_layer.unwrap_or(cfg.num_hidden_layers * 2 / 3);
+        let split = split_layer.unwrap_or(cfg.num_hidden_layers / 2);
         let worker = WorkerClient::connect(w_addr)?;
         eprintln!("[logos] connected to worker {w_addr}: {}", worker.info);
-        let model = Qwen2Model::load_layer_range(model_dir, 0, split, true, true)?;
+        let model = Qwen2Model::load_layer_range_with_quant(model_dir, 0, split, true, true, quant)?;
         (model, Some(worker))
     } else {
-        (Qwen2Model::load_from_dir(model_dir)?, None)
+        (Qwen2Model::load_from_dir_with_quant(model_dir, quant)?, None)
     };
 
     let cache = KvCache::for_layers(&model.config, model.layers.len());
     let buf = ScratchBuffers::new(&model.config);
     eprintln!(
-        "[logos] loaded local layers {}..{} ({} threads) in {:.2}s",
+        "[logos] loaded local layers {}..{} ({}, {:.0} MiB, {} threads) in {:.2}s",
         model.start_layer,
         model.end_layer,
+        model.quant.as_str(),
+        model.weight_memory_mib(),
         model.num_threads,
         t0.elapsed().as_secs_f64()
     );
@@ -142,9 +149,12 @@ fn handle_connection(mut stream: TcpStream, state: &mut ServerState) -> Result<(
                 None => "null".to_string(),
             };
             let json = format!(
-                "{{\"runtime\":\"{}\",\"model_type\":\"{}\",\"local_layers\":\"{}..{}\",\"num_hidden_layers\":{},\"hidden_size\":{},\"num_attention_heads\":{},\"num_key_value_heads\":{},\"vocab_size\":{},\"num_threads\":{},\"worker\":{}}}",
+                "{{\"runtime\":\"{}\",\"model_type\":\"{}\",\"quant\":\"{}\",\"weight_mib\":{:.0},\"chat_format\":\"{}\",\"local_layers\":\"{}..{}\",\"num_hidden_layers\":{},\"hidden_size\":{},\"num_attention_heads\":{},\"num_key_value_heads\":{},\"vocab_size\":{},\"num_threads\":{},\"worker\":{}}}",
                 json_escape(&logos_core::runtime_info()),
                 json_escape(&cfg.model_type),
+                state.model.quant.as_str(),
+                state.model.weight_memory_mib(),
+                state.tokenizer.detect_chat_format().as_str(),
                 state.model.start_layer,
                 state.model.end_layer,
                 cfg.num_hidden_layers,
@@ -205,7 +215,7 @@ fn handle_sse_generate(
         .write_all(headers.as_bytes())
         .map_err(|e| format!("write SSE headers failed: {e}"))?;
 
-    let full_prompt = Tokenizer::format_deepseek_r1_prompt(system, prompt);
+    let full_prompt = state.tokenizer.format_chat_prompt(system, prompt);
     let prompt_ids = state.tokenizer.encode(&full_prompt);
     clear_all_caches(state)?;
 
@@ -320,7 +330,7 @@ fn handle_chat_completions(
         .and_then(JsonValue::as_f64)
         .unwrap_or(0.95) as f32;
 
-    let full_prompt = Tokenizer::format_deepseek_r1_prompt(
+    let full_prompt = state.tokenizer.format_chat_prompt(
         if system_joined.is_empty() {
             None
         } else {
@@ -348,7 +358,11 @@ fn handle_chat_completions(
     let mut decoder = state.tokenizer.stream_decoder();
     let eos_id = state.model.config.eos_token_id.unwrap_or(151643);
     let mut generated = 0usize;
-    let mut out = String::from("<think>\n");
+    let mut out = if state.tokenizer.detect_chat_format() == logos_core::tokenizer::ChatFormat::DeepSeekR1 {
+        String::from("<think>\n")
+    } else {
+        String::new()
+    };
 
     while generated < max_tokens {
         if next_tok == eos_id {

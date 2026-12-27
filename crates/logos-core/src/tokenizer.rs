@@ -7,6 +7,22 @@ use std::path::Path;
 
 use crate::json::{self, JsonValue};
 
+/// Supported chat prompt templates detected from the tokenizer vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFormat {
+    DeepSeekR1,
+    QwenChatML,
+}
+
+impl ChatFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatFormat::DeepSeekR1 => "deepseek_r1",
+            ChatFormat::QwenChatML => "qwen_chatml",
+        }
+    }
+}
+
 /// Full-scratch Byte-Level BPE tokenizer loaded from Hugging Face `tokenizer.json`.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
@@ -131,10 +147,37 @@ impl Tokenizer {
         self.token_to_id.get(token).copied()
     }
 
+    /// Automatically detects whether this tokenizer belongs to DeepSeek-R1 or Qwen2.5 ChatML.
+    pub fn detect_chat_format(&self) -> ChatFormat {
+        if self.token_to_id.contains_key("<｜User｜>") {
+            ChatFormat::DeepSeekR1
+        } else {
+            ChatFormat::QwenChatML
+        }
+    }
+
+    /// Formats a prompt using the automatically detected chat template.
+    pub fn format_chat_prompt(&self, system: Option<&str>, user: &str) -> String {
+        match self.detect_chat_format() {
+            ChatFormat::DeepSeekR1 => Self::format_deepseek_r1_prompt(system, user),
+            ChatFormat::QwenChatML => Self::format_qwen_chatml_prompt(system, user),
+        }
+    }
+
     /// Formats a DeepSeek-R1-Distill-Qwen prompt with optional system prompt.
     pub fn format_deepseek_r1_prompt(system: Option<&str>, user: &str) -> String {
         let sys = system.unwrap_or("");
         format!("<｜begin▁of▁sentence｜>{sys}<｜User｜>{user}<｜Assistant｜><think>\n")
+    }
+
+    /// Formats a Qwen2.5-Instruct ChatML prompt with optional system prompt.
+    pub fn format_qwen_chatml_prompt(system: Option<&str>, user: &str) -> String {
+        let sys = system
+            .filter(|s| !s.is_empty())
+            .unwrap_or("You are Qwen, created by Alibaba Cloud. You are a helpful assistant.");
+        format!(
+            "<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
+        )
     }
 
     /// Encodes text into token IDs, honoring added/special tokens.

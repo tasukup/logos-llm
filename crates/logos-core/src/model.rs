@@ -1,17 +1,46 @@
 //! Full-scratch Qwen2 / DeepSeek-R1-Distill-Qwen Transformer inference engine.
 //!
 //! Zero external dependencies:
-//! - Weights are kept in compact `BF16` (`Vec<u16>`) to fit 1.5B–3B models easily in 16 GiB RAM.
+//! - Supports `BF16` (exact), `Q8_0` (8-bit block quantization, 1.125 B/param),
+//!   and `Q4_0` (4-bit packed block quantization, 0.625 B/param, ~3.2x smaller RAM & bandwidth).
 //! - Matrix-vector multiplications are parallelized across CPU cores via `std::thread::scope`.
-//! - Supports split-half RoPE, RMSNorm, Grouped-Query Attention (GQA) with KV Cache,
-//!   optional QKV biases (Qwen2), and SwiGLU MLP.
+//! - Supports layer-range loading for heterogeneous TCP Pipeline Parallelism.
 
 use std::path::Path;
 use std::thread;
 
 use crate::config::ModelConfig;
-use crate::safetensors::SafetensorsFile;
+use crate::safetensors::SafetensorsStore;
 use crate::tensor::bf16_to_f32;
+
+const QUANT_BLOCK: usize = 32;
+
+/// Weight storage / quantization mode for linear projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantMode {
+    Bf16,
+    Q8,
+    Q4,
+}
+
+impl QuantMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "bf16" | "f16" => Ok(QuantMode::Bf16),
+            "q8" | "q8_0" | "int8" => Ok(QuantMode::Q8),
+            "q4" | "q4_0" | "int4" => Ok(QuantMode::Q4),
+            other => Err(format!("unknown quant mode '{other}' (expected bf16, q8, or q4)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuantMode::Bf16 => "bf16",
+            QuantMode::Q8 => "q8_0",
+            QuantMode::Q4 => "q4_0",
+        }
+    }
+}
 
 /// Compact row-major `BF16` weight matrix `(rows, cols)`.
 #[derive(Debug, Clone)]
@@ -44,25 +73,219 @@ impl Bf16Matrix {
     }
 }
 
+/// Symmetric 8-bit block-quantized matrix (block size 32): `val ≈ q * scale`.
+#[derive(Debug, Clone)]
+pub struct Q8Matrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub blocks_per_row: usize,
+    pub scales: Vec<f32>,
+    pub quants: Vec<i8>,
+}
+
+impl Q8Matrix {
+    pub fn from_bf16(rows: usize, cols: usize, data: &[u16], num_threads: usize) -> Self {
+        let blocks_per_row = cols.div_ceil(QUANT_BLOCK);
+        let mut scales = vec![0.0f32; rows * blocks_per_row];
+        let mut quants = vec![0i8; rows * blocks_per_row * QUANT_BLOCK];
+
+        let threads = num_threads.max(1).min(rows.max(1));
+        let chunk_rows = rows.div_ceil(threads);
+
+        thread::scope(|s| {
+            let mut scale_chunks = scales.chunks_mut(chunk_rows * blocks_per_row);
+            let mut quant_chunks = quants.chunks_mut(chunk_rows * blocks_per_row * QUANT_BLOCK);
+            for chunk_idx in 0..threads {
+                let (Some(sc_out), Some(q_out)) = (scale_chunks.next(), quant_chunks.next()) else {
+                    break;
+                };
+                let start_row = chunk_idx * chunk_rows;
+                let row_count = sc_out.len() / blocks_per_row;
+                s.spawn(move || {
+                    for lr in 0..row_count {
+                        let r = start_row + lr;
+                        let src_row = &data[r * cols..(r + 1) * cols];
+                        for b in 0..blocks_per_row {
+                            let c0 = b * QUANT_BLOCK;
+                            let c1 = (c0 + QUANT_BLOCK).min(cols);
+                            let mut amax = 0.0f32;
+                            for &w in &src_row[c0..c1] {
+                                amax = amax.max(bf16_to_f32(w).abs());
+                            }
+                            let scale = amax / 127.0;
+                            let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                            sc_out[lr * blocks_per_row + b] = scale;
+                            let q_base = (lr * blocks_per_row + b) * QUANT_BLOCK;
+                            for (j, &w) in src_row[c0..c1].iter().enumerate() {
+                                let v = (bf16_to_f32(w) * inv).round().clamp(-127.0, 127.0) as i8;
+                                q_out[q_base + j] = v;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            rows,
+            cols,
+            blocks_per_row,
+            scales,
+            quants,
+        }
+    }
+}
+
+/// Symmetric 4-bit packed block-quantized matrix (block size 32, 16 bytes/block):
+/// low nibble = even index + 8, high nibble = odd index + 8; `val ≈ (nibble - 8) * scale`.
+#[derive(Debug, Clone)]
+pub struct Q4Matrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub blocks_per_row: usize,
+    pub scales: Vec<f32>,
+    /// Packed 4-bit nibbles: 16 bytes per 32-element block.
+    pub packed: Vec<u8>,
+}
+
+impl Q4Matrix {
+    pub fn from_bf16(rows: usize, cols: usize, data: &[u16], num_threads: usize) -> Self {
+        let blocks_per_row = cols.div_ceil(QUANT_BLOCK);
+        let bytes_per_block = QUANT_BLOCK / 2;
+        let mut scales = vec![0.0f32; rows * blocks_per_row];
+        let mut packed = vec![0x88u8; rows * blocks_per_row * bytes_per_block];
+
+        let threads = num_threads.max(1).min(rows.max(1));
+        let chunk_rows = rows.div_ceil(threads);
+
+        thread::scope(|s| {
+            let mut scale_chunks = scales.chunks_mut(chunk_rows * blocks_per_row);
+            let mut pack_chunks = packed.chunks_mut(chunk_rows * blocks_per_row * bytes_per_block);
+            for chunk_idx in 0..threads {
+                let (Some(sc_out), Some(p_out)) = (scale_chunks.next(), pack_chunks.next()) else {
+                    break;
+                };
+                let start_row = chunk_idx * chunk_rows;
+                let row_count = sc_out.len() / blocks_per_row;
+                s.spawn(move || {
+                    for lr in 0..row_count {
+                        let r = start_row + lr;
+                        let src_row = &data[r * cols..(r + 1) * cols];
+                        for b in 0..blocks_per_row {
+                            let c0 = b * QUANT_BLOCK;
+                            let c1 = (c0 + QUANT_BLOCK).min(cols);
+                            let mut amax = 0.0f32;
+                            for &w in &src_row[c0..c1] {
+                                amax = amax.max(bf16_to_f32(w).abs());
+                            }
+                            let scale = amax / 7.0;
+                            let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                            sc_out[lr * blocks_per_row + b] = scale;
+                            let p_base = (lr * blocks_per_row + b) * bytes_per_block;
+                            for pair in 0..bytes_per_block {
+                                let i0 = c0 + pair * 2;
+                                let i1 = i0 + 1;
+                                let q0 = if i0 < c1 {
+                                    ((bf16_to_f32(src_row[i0]) * inv).round().clamp(-8.0, 7.0)
+                                        as i32
+                                        + 8) as u8
+                                } else {
+                                    8
+                                };
+                                let q1 = if i1 < c1 {
+                                    ((bf16_to_f32(src_row[i1]) * inv).round().clamp(-8.0, 7.0)
+                                        as i32
+                                        + 8) as u8
+                                } else {
+                                    8
+                                };
+                                p_out[p_base + pair] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            rows,
+            cols,
+            blocks_per_row,
+            scales,
+            packed,
+        }
+    }
+}
+
+/// Linear layer weight matrix in `BF16`, `Q8_0`, or `Q4_0`.
+#[derive(Debug, Clone)]
+pub enum WeightMatrix {
+    Bf16(Bf16Matrix),
+    Q8(Q8Matrix),
+    Q4(Q4Matrix),
+}
+
+impl WeightMatrix {
+    pub fn from_bf16(
+        rows: usize,
+        cols: usize,
+        data: Vec<u16>,
+        quant: QuantMode,
+        num_threads: usize,
+    ) -> Result<Self, String> {
+        let bf16 = Bf16Matrix::new(rows, cols, data)?;
+        Ok(match quant {
+            QuantMode::Bf16 => WeightMatrix::Bf16(bf16),
+            QuantMode::Q8 => WeightMatrix::Q8(Q8Matrix::from_bf16(rows, cols, &bf16.data, num_threads)),
+            QuantMode::Q4 => WeightMatrix::Q4(Q4Matrix::from_bf16(rows, cols, &bf16.data, num_threads)),
+        })
+    }
+
+    pub fn rows(&self) -> usize {
+        match self {
+            WeightMatrix::Bf16(m) => m.rows,
+            WeightMatrix::Q8(m) => m.rows,
+            WeightMatrix::Q4(m) => m.rows,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        match self {
+            WeightMatrix::Bf16(m) => m.cols,
+            WeightMatrix::Q8(m) => m.cols,
+            WeightMatrix::Q4(m) => m.cols,
+        }
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        match self {
+            WeightMatrix::Bf16(m) => m.data.len() * 2,
+            WeightMatrix::Q8(m) => m.scales.len() * 4 + m.quants.len(),
+            WeightMatrix::Q4(m) => m.scales.len() * 4 + m.packed.len(),
+        }
+    }
+}
+
 /// One Transformer decoder layer (Qwen2 / DeepSeek-R1-Distill-Qwen).
 pub struct TransformerLayer {
     pub input_layernorm: Vec<f32>,
-    pub q_proj: Bf16Matrix,
+    pub q_proj: WeightMatrix,
     pub q_bias: Option<Vec<f32>>,
-    pub k_proj: Bf16Matrix,
+    pub k_proj: WeightMatrix,
     pub k_bias: Option<Vec<f32>>,
-    pub v_proj: Bf16Matrix,
+    pub v_proj: WeightMatrix,
     pub v_bias: Option<Vec<f32>>,
-    pub o_proj: Bf16Matrix,
+    pub o_proj: WeightMatrix,
     pub post_attention_layernorm: Vec<f32>,
-    pub gate_proj: Bf16Matrix,
-    pub up_proj: Bf16Matrix,
-    pub down_proj: Bf16Matrix,
+    pub gate_proj: WeightMatrix,
+    pub up_proj: WeightMatrix,
+    pub down_proj: WeightMatrix,
 }
 
 /// Complete or layer-sharded Qwen2 / DeepSeek-R1-Distill-Qwen model loaded in memory.
 pub struct Qwen2Model {
     pub config: ModelConfig,
+    pub quant: QuantMode,
     /// Inclusive start layer index held by this node.
     pub start_layer: usize,
     /// Exclusive end layer index held by this node.
@@ -71,15 +294,15 @@ pub struct Qwen2Model {
     pub layers: Vec<TransformerLayer>,
     pub final_norm: Option<Vec<f32>>,
     /// Separate `lm_head` weight when `tie_word_embeddings` is `false`.
-    pub lm_head: Option<Bf16Matrix>,
+    pub lm_head: Option<WeightMatrix>,
+    /// Precomputed RoPE inverse frequencies (`head_dim / 2`).
+    pub rope_inv_freq: Vec<f32>,
     pub num_threads: usize,
 }
 
 /// Incremental Key-Value cache for autoregressive decoding (scoped to locally held layers).
 pub struct KvCache {
-    /// Per-local-layer cached keys: `k[local_layer]` has length `seq_len * kv_dim`.
     pub k: Vec<Vec<f32>>,
-    /// Per-local-layer cached values: `v[local_layer]` has length `seq_len * kv_dim`.
     pub v: Vec<Vec<f32>>,
     pub kv_dim: usize,
     pub seq_len: usize,
@@ -147,20 +370,43 @@ impl ScratchBuffers {
 }
 
 impl Qwen2Model {
-    /// Loads all layers of a Qwen2 / DeepSeek-R1-Distill-Qwen model from a directory.
+    /// Loads all layers of a Qwen2 / DeepSeek-R1-Distill-Qwen model in `BF16`.
     pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
-        let config = ModelConfig::from_file(dir.as_ref().join("config.json"))?;
-        Self::load_layer_range(dir, 0, config.num_hidden_layers, true, true)
+        Self::load_from_dir_with_quant(dir, QuantMode::Bf16)
     }
 
-    /// Loads only layers `[start_layer..end_layer)` (and optionally embeddings / lm_head)
-    /// for distributed Pipeline Parallelism across multiple machines.
+    /// Loads all layers with the requested quantization mode (`bf16`, `q8`, `q4`).
+    pub fn load_from_dir_with_quant(dir: impl AsRef<Path>, quant: QuantMode) -> Result<Self, String> {
+        let config = ModelConfig::from_file(dir.as_ref().join("config.json"))?;
+        Self::load_layer_range_with_quant(dir, 0, config.num_hidden_layers, true, true, quant)
+    }
+
+    /// Loads only layers `[start_layer..end_layer)` in `BF16`.
     pub fn load_layer_range(
         dir: impl AsRef<Path>,
         start_layer: usize,
         end_layer: usize,
         load_embed: bool,
         load_head: bool,
+    ) -> Result<Self, String> {
+        Self::load_layer_range_with_quant(
+            dir,
+            start_layer,
+            end_layer,
+            load_embed,
+            load_head,
+            QuantMode::Bf16,
+        )
+    }
+
+    /// Loads only layers `[start_layer..end_layer)` with optional quantization (`bf16` / `q8` / `q4`).
+    pub fn load_layer_range_with_quant(
+        dir: impl AsRef<Path>,
+        start_layer: usize,
+        end_layer: usize,
+        load_embed: bool,
+        load_head: bool,
+        quant: QuantMode,
     ) -> Result<Self, String> {
         let dir = dir.as_ref();
         let config = ModelConfig::from_file(dir.join("config.json"))?;
@@ -171,82 +417,119 @@ impl Qwen2Model {
             ));
         }
 
-        let sf = SafetensorsFile::open(dir.join("model.safetensors"))?;
-        let mut file = sf.open_file()?;
+        let num_threads = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
 
-        let load_mat = |file: &mut std::fs::File, name: &str| -> Result<Bf16Matrix, String> {
-            let (shape, data) = sf.load_tensor_bf16_with(file, name)?;
+        let mut store = SafetensorsStore::open_dir(dir)?;
+
+        let load_bf16 = |store: &mut SafetensorsStore, name: &str| -> Result<Bf16Matrix, String> {
+            let (shape, data) = store.load_tensor_bf16(name)?;
             if shape.len() != 2 {
                 return Err(format!("expected 2D weight for '{name}', got {:?}", shape));
             }
             Bf16Matrix::new(shape[0], shape[1], data)
         };
 
-        let load_vec = |file: &mut std::fs::File, name: &str| -> Result<Vec<f32>, String> {
-            Ok(sf.load_tensor_f32_with(file, name)?.data)
+        let load_mat = |store: &mut SafetensorsStore, name: &str| -> Result<WeightMatrix, String> {
+            let (shape, data) = store.load_tensor_bf16(name)?;
+            if shape.len() != 2 {
+                return Err(format!("expected 2D weight for '{name}', got {:?}", shape));
+            }
+            WeightMatrix::from_bf16(shape[0], shape[1], data, quant, num_threads)
+        };
+
+        let load_vec = |store: &mut SafetensorsStore, name: &str| -> Result<Vec<f32>, String> {
+            Ok(store.load_tensor_f32(name)?.data)
         };
 
         let load_opt_vec =
-            |file: &mut std::fs::File, name: &str| -> Result<Option<Vec<f32>>, String> {
-                if sf.contains(name) {
-                    Ok(Some(sf.load_tensor_f32_with(file, name)?.data))
+            |store: &mut SafetensorsStore, name: &str| -> Result<Option<Vec<f32>>, String> {
+                if store.contains(name) {
+                    Ok(Some(store.load_tensor_f32(name)?.data))
                 } else {
                     Ok(None)
                 }
             };
 
         let embed_tokens = if load_embed || (load_head && config.tie_word_embeddings) {
-            Some(load_mat(&mut file, "model.embed_tokens.weight")?)
+            Some(load_bf16(&mut store, "model.embed_tokens.weight")?)
         } else {
             None
         };
         let final_norm = if load_head {
-            Some(load_vec(&mut file, "model.norm.weight")?)
+            Some(load_vec(&mut store, "model.norm.weight")?)
         } else {
             None
         };
-        let lm_head = if load_head && !config.tie_word_embeddings && sf.contains("lm_head.weight") {
-            Some(load_mat(&mut file, "lm_head.weight")?)
-        } else {
-            None
-        };
+        let lm_head =
+            if load_head && !config.tie_word_embeddings && store.contains("lm_head.weight") {
+                Some(load_mat(&mut store, "lm_head.weight")?)
+            } else {
+                None
+            };
 
         let mut layers = Vec::with_capacity(end_layer - start_layer);
         for i in start_layer..end_layer {
             let p = format!("model.layers.{i}");
             layers.push(TransformerLayer {
-                input_layernorm: load_vec(&mut file, &format!("{p}.input_layernorm.weight"))?,
-                q_proj: load_mat(&mut file, &format!("{p}.self_attn.q_proj.weight"))?,
-                q_bias: load_opt_vec(&mut file, &format!("{p}.self_attn.q_proj.bias"))?,
-                k_proj: load_mat(&mut file, &format!("{p}.self_attn.k_proj.weight"))?,
-                k_bias: load_opt_vec(&mut file, &format!("{p}.self_attn.k_proj.bias"))?,
-                v_proj: load_mat(&mut file, &format!("{p}.self_attn.v_proj.weight"))?,
-                v_bias: load_opt_vec(&mut file, &format!("{p}.self_attn.v_proj.bias"))?,
-                o_proj: load_mat(&mut file, &format!("{p}.self_attn.o_proj.weight"))?,
+                input_layernorm: load_vec(&mut store, &format!("{p}.input_layernorm.weight"))?,
+                q_proj: load_mat(&mut store, &format!("{p}.self_attn.q_proj.weight"))?,
+                q_bias: load_opt_vec(&mut store, &format!("{p}.self_attn.q_proj.bias"))?,
+                k_proj: load_mat(&mut store, &format!("{p}.self_attn.k_proj.weight"))?,
+                k_bias: load_opt_vec(&mut store, &format!("{p}.self_attn.k_proj.bias"))?,
+                v_proj: load_mat(&mut store, &format!("{p}.self_attn.v_proj.weight"))?,
+                v_bias: load_opt_vec(&mut store, &format!("{p}.self_attn.v_proj.bias"))?,
+                o_proj: load_mat(&mut store, &format!("{p}.self_attn.o_proj.weight"))?,
                 post_attention_layernorm: load_vec(
-                    &mut file,
+                    &mut store,
                     &format!("{p}.post_attention_layernorm.weight"),
                 )?,
-                gate_proj: load_mat(&mut file, &format!("{p}.mlp.gate_proj.weight"))?,
-                up_proj: load_mat(&mut file, &format!("{p}.mlp.up_proj.weight"))?,
-                down_proj: load_mat(&mut file, &format!("{p}.mlp.down_proj.weight"))?,
+                gate_proj: load_mat(&mut store, &format!("{p}.mlp.gate_proj.weight"))?,
+                up_proj: load_mat(&mut store, &format!("{p}.mlp.up_proj.weight"))?,
+                down_proj: load_mat(&mut store, &format!("{p}.mlp.down_proj.weight"))?,
             });
         }
 
-        let num_threads = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
+        let head_dim = config.head_dim();
+        let half = head_dim / 2;
+        let rope_inv_freq: Vec<f32> = (0..half)
+            .map(|i| 1.0 / config.rope_theta.powf((2 * i) as f32 / head_dim as f32))
+            .collect();
 
         Ok(Self {
             config,
+            quant,
             start_layer,
             end_layer,
             embed_tokens,
             layers,
             final_norm,
             lm_head,
+            rope_inv_freq,
             num_threads,
         })
+    }
+
+    /// Approximate RAM footprint of loaded weights on this node (in MiB).
+    pub fn weight_memory_mib(&self) -> f64 {
+        let mut bytes = 0usize;
+        if let Some(e) = &self.embed_tokens {
+            bytes += e.data.len() * 2;
+        }
+        if let Some(h) = &self.lm_head {
+            bytes += h.memory_bytes();
+        }
+        for l in &self.layers {
+            bytes += l.q_proj.memory_bytes()
+                + l.k_proj.memory_bytes()
+                + l.v_proj.memory_bytes()
+                + l.o_proj.memory_bytes()
+                + l.gate_proj.memory_bytes()
+                + l.up_proj.memory_bytes()
+                + l.down_proj.memory_bytes();
+        }
+        bytes as f64 / (1024.0 * 1024.0)
     }
 
     /// Embeds `token_id` into `buf.x`.
@@ -266,8 +549,7 @@ impl Qwen2Model {
         Ok(())
     }
 
-    /// Runs `buf.x` through all locally held Transformer layers at sequence position `pos`,
-    /// updating `cache` in-place.
+    /// Runs `buf.x` through all locally held Transformer layers at sequence position `pos`.
     pub fn forward_local_layers(
         &self,
         pos: usize,
@@ -281,26 +563,35 @@ impl Qwen2Model {
         let gqa_group = cfg.gqa_group_size();
         let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
 
+        // Precompute cos/sin once for this sequence position.
+        let pos_f = pos as f32;
+        let half = self.rope_inv_freq.len();
+        let mut cos_tab = [0.0f32; 128];
+        let mut sin_tab = [0.0f32; 128];
+        for i in 0..half {
+            let (s, c) = (pos_f * self.rope_inv_freq[i]).sin_cos();
+            sin_tab[i] = s;
+            cos_tab[i] = c;
+        }
+
         for (local_idx, layer) in self.layers.iter().enumerate() {
-            // Pre-attention RMSNorm
             rms_norm(&buf.x, &layer.input_layernorm, cfg.rms_norm_eps, &mut buf.x_norm);
 
-            // Q, K, V projections
-            matvec_bf16(
+            matvec(
                 &layer.q_proj,
                 layer.q_bias.as_deref(),
                 &buf.x_norm,
                 &mut buf.q,
                 self.num_threads,
             );
-            matvec_bf16(
+            matvec(
                 &layer.k_proj,
                 layer.k_bias.as_deref(),
                 &buf.x_norm,
                 &mut buf.k,
                 self.num_threads,
             );
-            matvec_bf16(
+            matvec(
                 &layer.v_proj,
                 layer.v_bias.as_deref(),
                 &buf.x_norm,
@@ -308,15 +599,12 @@ impl Qwen2Model {
                 self.num_threads,
             );
 
-            // Split-half RoPE
-            apply_rope(&mut buf.q, n_heads, head_dim, pos, cfg.rope_theta);
-            apply_rope(&mut buf.k, n_kv_heads, head_dim, pos, cfg.rope_theta);
+            apply_rope_cached(&mut buf.q, n_heads, head_dim, &cos_tab[..half], &sin_tab[..half]);
+            apply_rope_cached(&mut buf.k, n_kv_heads, head_dim, &cos_tab[..half], &sin_tab[..half]);
 
-            // Append K, V to local cache
             cache.k[local_idx].extend_from_slice(&buf.k);
             cache.v[local_idx].extend_from_slice(&buf.v);
 
-            // Grouped-Query Attention (GQA)
             let seq_len = pos + 1;
             buf.scores.resize(seq_len, 0.0);
             let k_cache = &cache.k[local_idx];
@@ -346,21 +634,19 @@ impl Qwen2Model {
                 }
             }
 
-            // Output projection + residual add
-            matvec_bf16(&layer.o_proj, None, &buf.attn_out, &mut buf.proj_out, self.num_threads);
+            matvec(&layer.o_proj, None, &buf.attn_out, &mut buf.proj_out, self.num_threads);
             for (dst, &src) in buf.x.iter_mut().zip(buf.proj_out.iter()) {
                 *dst += src;
             }
 
-            // Post-attention RMSNorm + SwiGLU MLP
             rms_norm(
                 &buf.x,
                 &layer.post_attention_layernorm,
                 cfg.rms_norm_eps,
                 &mut buf.x_norm,
             );
-            matvec_bf16(&layer.gate_proj, None, &buf.x_norm, &mut buf.gate, self.num_threads);
-            matvec_bf16(&layer.up_proj, None, &buf.x_norm, &mut buf.up, self.num_threads);
+            matvec(&layer.gate_proj, None, &buf.x_norm, &mut buf.gate, self.num_threads);
+            matvec(&layer.up_proj, None, &buf.x_norm, &mut buf.up, self.num_threads);
 
             for (g, &u) in buf.gate.iter_mut().zip(buf.up.iter()) {
                 let gv = *g;
@@ -368,7 +654,7 @@ impl Qwen2Model {
                 *g = silu * u;
             }
 
-            matvec_bf16(&layer.down_proj, None, &buf.gate, &mut buf.proj_out, self.num_threads);
+            matvec(&layer.down_proj, None, &buf.gate, &mut buf.proj_out, self.num_threads);
             for (dst, &src) in buf.x.iter_mut().zip(buf.proj_out.iter()) {
                 *dst += src;
             }
@@ -384,14 +670,15 @@ impl Qwen2Model {
             .final_norm
             .as_ref()
             .ok_or("final_norm not loaded on this node")?;
-        let head = self
-            .lm_head
-            .as_ref()
-            .or(self.embed_tokens.as_ref())
-            .ok_or("lm_head / embed_tokens not loaded on this node")?;
-
         rms_norm(&buf.x, final_norm, self.config.rms_norm_eps, &mut buf.x_norm);
-        matvec_bf16(head, None, &buf.x_norm, &mut buf.logits, self.num_threads);
+
+        if let Some(head) = &self.lm_head {
+            matvec(head, None, &buf.x_norm, &mut buf.logits, self.num_threads);
+        } else if let Some(embed) = &self.embed_tokens {
+            matvec_bf16(embed, None, &buf.x_norm, &mut buf.logits, self.num_threads);
+        } else {
+            return Err("lm_head / embed_tokens not loaded on this node".to_string());
+        }
         Ok(())
     }
 
@@ -426,7 +713,7 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
-/// Split-half Rotary Position Embedding (HuggingFace Qwen2 / Llama convention).
+/// Split-half Rotary Position Embedding (direct trig computation).
 pub fn apply_rope(
     vec: &mut [f32],
     num_heads: usize,
@@ -440,8 +727,29 @@ pub fn apply_rope(
         let head = &mut vec[h * head_dim..(h + 1) * head_dim];
         for i in 0..half {
             let freq = 1.0 / rope_theta.powf((2 * i) as f32 / head_dim as f32);
-            let angle = pos_f * freq;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = (pos_f * freq).sin_cos();
+            let x0 = head[i];
+            let x1 = head[i + half];
+            head[i] = x0 * cos - x1 * sin;
+            head[i + half] = x1 * cos + x0 * sin;
+        }
+    }
+}
+
+#[inline]
+fn apply_rope_cached(
+    vec: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    cos_tab: &[f32],
+    sin_tab: &[f32],
+) {
+    let half = head_dim / 2;
+    for h in 0..num_heads {
+        let head = &mut vec[h * head_dim..(h + 1) * head_dim];
+        for i in 0..half {
+            let cos = cos_tab[i];
+            let sin = sin_tab[i];
             let x0 = head[i];
             let x1 = head[i + half];
             head[i] = x0 * cos - x1 * sin;
@@ -485,7 +793,22 @@ pub fn softmax_inplace(xs: &mut [f32]) {
     }
 }
 
-/// Parallel matrix-vector multiply: `out[r] = dot(W_bf16[r], x) + bias[r]`.
+/// Dispatches parallel matrix-vector multiply for `BF16`, `Q8_0`, or `Q4_0`.
+pub fn matvec(
+    mat: &WeightMatrix,
+    bias: Option<&[f32]>,
+    x: &[f32],
+    out: &mut [f32],
+    num_threads: usize,
+) {
+    match mat {
+        WeightMatrix::Bf16(m) => matvec_bf16(m, bias, x, out, num_threads),
+        WeightMatrix::Q8(m) => matvec_q8(m, bias, x, out, num_threads),
+        WeightMatrix::Q4(m) => matvec_q4(m, bias, x, out, num_threads),
+    }
+}
+
+/// Parallel matrix-vector multiply for `BF16`.
 pub fn matvec_bf16(
     mat: &Bf16Matrix,
     bias: Option<&[f32]>,
@@ -494,31 +817,22 @@ pub fn matvec_bf16(
     num_threads: usize,
 ) {
     let rows = mat.rows;
-    let cols = mat.cols;
-    debug_assert_eq!(x.len(), cols);
-    debug_assert_eq!(out.len(), rows);
-
-    // For small matrices, avoid thread spawn overhead.
     if num_threads <= 1 || rows < 256 {
-        compute_rows(mat, bias, x, out, 0);
+        compute_rows_bf16(mat, bias, x, out, 0);
         return;
     }
-
     let threads = num_threads.min(rows);
     let chunk_rows = rows.div_ceil(threads);
-
     thread::scope(|s| {
         for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
             let start_row = chunk_idx * chunk_rows;
-            s.spawn(move || {
-                compute_rows(mat, bias, x, out_chunk, start_row);
-            });
+            s.spawn(move || compute_rows_bf16(mat, bias, x, out_chunk, start_row));
         }
     });
 }
 
 #[inline]
-fn compute_rows(
+fn compute_rows_bf16(
     mat: &Bf16Matrix,
     bias: Option<&[f32]>,
     x: &[f32],
@@ -553,6 +867,135 @@ fn compute_rows(
     }
 }
 
+/// Parallel matrix-vector multiply for `Q8_0`.
+pub fn matvec_q8(
+    mat: &Q8Matrix,
+    bias: Option<&[f32]>,
+    x: &[f32],
+    out: &mut [f32],
+    num_threads: usize,
+) {
+    let rows = mat.rows;
+    if num_threads <= 1 || rows < 256 {
+        compute_rows_q8(mat, bias, x, out, 0);
+        return;
+    }
+    let threads = num_threads.min(rows);
+    let chunk_rows = rows.div_ceil(threads);
+    thread::scope(|s| {
+        for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
+            let start_row = chunk_idx * chunk_rows;
+            s.spawn(move || compute_rows_q8(mat, bias, x, out_chunk, start_row));
+        }
+    });
+}
+
+#[inline]
+fn compute_rows_q8(
+    mat: &Q8Matrix,
+    bias: Option<&[f32]>,
+    x: &[f32],
+    out_chunk: &mut [f32],
+    start_row: usize,
+) {
+    let bpr = mat.blocks_per_row;
+    let cols = mat.cols;
+    for (local_r, dst) in out_chunk.iter_mut().enumerate() {
+        let r = start_row + local_r;
+        let sc_row = &mat.scales[r * bpr..(r + 1) * bpr];
+        let q_row = &mat.quants[r * bpr * QUANT_BLOCK..(r + 1) * bpr * QUANT_BLOCK];
+        let mut total = 0.0f32;
+        for (b, &scale) in sc_row.iter().enumerate() {
+            let c0 = b * QUANT_BLOCK;
+            let c1 = (c0 + QUANT_BLOCK).min(cols);
+            let q_blk = &q_row[c0..c1];
+            let x_blk = &x[c0..c1];
+            let mut acc = 0.0f32;
+            for (&q, &xv) in q_blk.iter().zip(x_blk.iter()) {
+                acc += (q as f32) * xv;
+            }
+            total += acc * scale;
+        }
+        if let Some(b) = bias {
+            total += b[r];
+        }
+        *dst = total;
+    }
+}
+
+/// Parallel matrix-vector multiply for `Q4_0`.
+pub fn matvec_q4(
+    mat: &Q4Matrix,
+    bias: Option<&[f32]>,
+    x: &[f32],
+    out: &mut [f32],
+    num_threads: usize,
+) {
+    let rows = mat.rows;
+    if num_threads <= 1 || rows < 256 {
+        compute_rows_q4(mat, bias, x, out, 0);
+        return;
+    }
+    let threads = num_threads.min(rows);
+    let chunk_rows = rows.div_ceil(threads);
+    thread::scope(|s| {
+        for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
+            let start_row = chunk_idx * chunk_rows;
+            s.spawn(move || compute_rows_q4(mat, bias, x, out_chunk, start_row));
+        }
+    });
+}
+
+#[inline]
+fn compute_rows_q4(
+    mat: &Q4Matrix,
+    bias: Option<&[f32]>,
+    x: &[f32],
+    out_chunk: &mut [f32],
+    start_row: usize,
+) {
+    let bpr = mat.blocks_per_row;
+    let bpb = QUANT_BLOCK / 2;
+    let cols = mat.cols;
+    for (local_r, dst) in out_chunk.iter_mut().enumerate() {
+        let r = start_row + local_r;
+        let sc_row = &mat.scales[r * bpr..(r + 1) * bpr];
+        let p_row = &mat.packed[r * bpr * bpb..(r + 1) * bpr * bpb];
+        let mut total = 0.0f32;
+        for (b, &scale) in sc_row.iter().enumerate() {
+            let c0 = b * QUANT_BLOCK;
+            let p_blk = &p_row[b * bpb..(b + 1) * bpb];
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            if c0 + QUANT_BLOCK <= cols {
+                let x_blk = &x[c0..c0 + QUANT_BLOCK];
+                for (pair, &byte) in p_blk.iter().enumerate() {
+                    let q0 = ((byte & 0x0F) as i32 - 8) as f32;
+                    let q1 = ((byte >> 4) as i32 - 8) as f32;
+                    acc0 += q0 * x_blk[pair * 2];
+                    acc1 += q1 * x_blk[pair * 2 + 1];
+                }
+            } else {
+                for (pair, &byte) in p_blk.iter().enumerate() {
+                    let i0 = c0 + pair * 2;
+                    let i1 = i0 + 1;
+                    if i0 < cols {
+                        acc0 += (((byte & 0x0F) as i32 - 8) as f32) * x[i0];
+                    }
+                    if i1 < cols {
+                        acc1 += (((byte >> 4) as i32 - 8) as f32) * x[i1];
+                    }
+                }
+            }
+            total += (acc0 + acc1) * scale;
+        }
+        if let Some(b) = bias {
+            total += b[r];
+        }
+        *dst = total;
+    }
+}
+
 /// Simple zero-dependency sampler (Greedy or Temperature + Top-p with xorshift64* PRNG).
 pub struct Sampler {
     pub temperature: f32,
@@ -570,7 +1013,6 @@ impl Sampler {
     }
 
     fn next_f32(&mut self) -> f32 {
-        // xorshift64*
         let mut x = self.rng_state;
         x ^= x >> 12;
         x ^= x << 25;
@@ -580,10 +1022,8 @@ impl Sampler {
         ((val >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    /// Selects the next token ID from `logits`.
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
         if self.temperature <= 0.0 {
-            // Greedy argmax
             let mut best_idx = 0usize;
             let mut best_val = f32::NEG_INFINITY;
             for (i, &v) in logits.iter().enumerate() {
@@ -608,7 +1048,6 @@ impl Sampler {
             *p *= inv_sum;
         }
 
-        // Top-p (nucleus) filtering
         probs.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut cum = 0.0f32;
         let mut cutoff = probs.len();
@@ -636,13 +1075,16 @@ impl Sampler {
 mod tests {
     use super::*;
 
+    fn f32_to_bf16(v: f32) -> u16 {
+        (v.to_bits() >> 16) as u16
+    }
+
     #[test]
     fn rms_norm_unit_weights() {
         let x = [3.0f32, 4.0];
         let w = [1.0f32, 1.0];
         let mut out = [0.0f32; 2];
         rms_norm(&x, &w, 0.0, &mut out);
-        // rms = sqrt((9 + 16) / 2) = sqrt(12.5)
         let rms = 12.5f32.sqrt();
         assert!((out[0] - 3.0 / rms).abs() < 1e-6);
         assert!((out[1] - 4.0 / rms).abs() < 1e-6);
@@ -665,5 +1107,35 @@ mod tests {
         let sum: f32 = v.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
         assert!(v[2] > v[1] && v[1] > v[0]);
+    }
+
+    #[test]
+    fn q8_and_q4_matvec_approximate_bf16() {
+        let rows = 4;
+        let cols = 64;
+        let mut bf16_data = Vec::with_capacity(rows * cols);
+        for i in 0..rows * cols {
+            let val = ((i as f32 * 0.13).sin()) * 1.5;
+            bf16_data.push(f32_to_bf16(val));
+        }
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.07).cos()).collect();
+
+        let w_bf16 = WeightMatrix::from_bf16(rows, cols, bf16_data.clone(), QuantMode::Bf16, 1).unwrap();
+        let w_q8 = WeightMatrix::from_bf16(rows, cols, bf16_data.clone(), QuantMode::Q8, 1).unwrap();
+        let w_q4 = WeightMatrix::from_bf16(rows, cols, bf16_data, QuantMode::Q4, 1).unwrap();
+
+        let mut out_bf16 = vec![0.0; rows];
+        let mut out_q8 = vec![0.0; rows];
+        let mut out_q4 = vec![0.0; rows];
+        matvec(&w_bf16, None, &x, &mut out_bf16, 1);
+        matvec(&w_q8, None, &x, &mut out_q8, 1);
+        matvec(&w_q4, None, &x, &mut out_q4, 1);
+
+        for r in 0..rows {
+            assert!((out_bf16[r] - out_q8[r]).abs() < 0.15, "q8 row {r} diverged");
+            assert!((out_bf16[r] - out_q4[r]).abs() < 1.5, "q4 row {r} diverged");
+        }
+        assert!(w_q4.memory_bytes() < w_q8.memory_bytes());
+        assert!(w_q8.memory_bytes() < w_bf16.memory_bytes());
     }
 }
