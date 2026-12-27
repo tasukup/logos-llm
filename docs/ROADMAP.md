@@ -28,10 +28,10 @@
 - [x] Gemini からの入力連携インターフェース（CLI / stdin・ローカル HTTP API `/v1/chat/completions`・SSE `/api/generate`）＋ Rust バイナリ内蔵の軽量 Web コックピット UI（`<think>` 折りたたみ表示・`tok/s` メーター）
 
 ## Phase 4: 量子化 & アーキテクチャ別最適化（M4 × `king@mini`）
-- [ ] 4bit / 8bit 量子化フォーマットのデコーダ＆量子化行列積実装
-- [ ] **Mac M4 最適化**：マルチスレッド、ARM NEON SIMD、Accelerate（BLAS）/ Metal コンピュートシェーダ
-- [ ] **Intel Mac (`king@mini`) 最適化**：マルチスレッド、x86_64 AVX2 / FMA SIMD、Accelerate（BLAS）
-- [ ] M4 vs `king@mini` の同一コードベース実測ベンチマーク比較（Qiita 公開用データ収集）
+- [x] 4bit（`Q4_0`）/ 8bit（`Q8_0`）ブロック量子化＆量子化行列ベクトル積実装（`Q8_0` で M4 1.5B が **12.10 tok/s / RAM -38%**）
+- [x] マルチシャード `.safetensors` 対応＋`Qwen2.5-7B-Instruct`（76 億パラメータ）を M4（5.38 GiB）× `king@mini`（3.25 GiB）で分散稼働
+- [ ] **Mac M4 さらなる高速化**：ARM NEON `sdot` / Accelerate（BLAS）/ Metal コンピュートシェーダ
+- [ ] **Intel Mac (`king@mini`) さらなる高速化**：AVX2 / FMA イントリンシック最適化
 
 ## Phase 5: 2 台フル活用・分散推論 & 役割分担（M4 × `king@mini`）
 - [x] **分散推論（Pipeline Parallelism）**：Transformer の層（M4: `0..20` / `king@mini`: `20..28`）を分割配置し、自作 Rust TCP バイナリプロトコルで隠れ状態（6KB）を往復転送して異種アーキテクチャ（`arm64` macOS × `x86_64` Debian Linux）で **5.83 tok/s・出力 100% 一致** を達成

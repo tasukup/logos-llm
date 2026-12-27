@@ -6,7 +6,7 @@
 
 | # | 仮タイトル | 対応フェーズ | 状態 |
 | :-: | :--- | :--- | :--- |
-| 01 | **依存ゼロの Rust で LLM を自作し始めた話 — Mac M4 × Intel Mac (`king@mini`) 2台構成と設計の全記録** | Phase 0 | 企画中 |
+| 01 | [**依存ゼロの Rust で LLM を自作し、Apple M4 と Intel Mac (Debian Linux) で LAN 分散推論した全記録**](01-rust-zero-dep-llm-m4-intel-mac.md) | Phase 0〜5 | ドラフト完成（投稿可能） |
 | 02 | **外部クレートなしで `.safetensors` と BPE トークナイザを Rust フルスクラッチ実装する** | Phase 1〜2 | 未着手 |
 | 03 | **自作 Rust エンジンで Qwen / DeepSeek-R1 蒸留版が初めて喋った日（RMSNorm / RoPE / GQA / SwiGLU）** | Phase 3 | 未着手 |
 | 04 | **4bit 量子化＋Apple Silicon (M4) vs Intel Mac (`king@mini`) SIMD/BLAS/Metal 最適化ベンチマーク対決** | Phase 4 | 未着手 |
