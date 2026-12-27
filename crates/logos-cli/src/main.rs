@@ -1,3 +1,5 @@
+mod server;
+
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -60,6 +62,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("serve") => {
+            if let Err(err) = cmd_serve(&args[2..]) {
+                eprintln!("serve failed: {err}");
+                std::process::exit(1);
+            }
+        }
         _ => {
             println!("{}", logos_core::runtime_info());
             println!("Usage:");
@@ -68,8 +76,40 @@ fn main() {
             println!("  logos inspect <model.safetensors | config.json>");
             println!("  logos tokenize <tokenizer.json> <text>");
             println!("  logos generate <model_dir> <prompt> [--max-tokens N] [--temp T] [--raw]");
+            println!("  logos serve <model_dir> [--bind 127.0.0.1] [--port 8080]");
         }
     }
+}
+
+fn cmd_serve(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: logos serve <model_dir> [--bind 127.0.0.1] [--port 8080]".to_string());
+    }
+    let model_dir = Path::new(&args[0]);
+    let mut bind = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" => {
+                i += 1;
+                bind = args.get(i).ok_or("missing value for --bind")?.clone();
+            }
+            "--port" => {
+                i += 1;
+                port = args
+                    .get(i)
+                    .ok_or("missing value for --port")?
+                    .parse()
+                    .map_err(|_| "invalid --port")?;
+            }
+            other => return Err(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+
+    server::run_server(model_dir, &bind, port)
 }
 
 fn cmd_generate(args: &[String]) -> Result<(), String> {

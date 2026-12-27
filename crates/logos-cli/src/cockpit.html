@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>logos-llm — Cockpit</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #182033;
+      --border: #253047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --think-bg: #101624;
+      --think-border: #2a3954;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: 0.5px;
+    }
+    .badge {
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .badge.ok {
+      background: rgba(52, 211, 153, 0.14);
+      color: var(--emerald);
+      border-color: rgba(52, 211, 153, 0.35);
+    }
+    .metrics {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    .metric {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      border-radius: 8px;
+      color: var(--muted);
+    }
+    .metric strong {
+      color: var(--text);
+      margin-left: 4px;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      flex: 1;
+      min-height: 0;
+    }
+    @media (max-width: 820px) {
+      .layout { grid-template-columns: 1fr; }
+      aside { display: none; }
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .kv {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--text);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input[type="number"], input[type="range"], textarea.sys {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    .preset-btn {
+      width: 100%;
+      text-align: left;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      margin-bottom: 6px;
+      transition: border-color 0.15s;
+    }
+    .preset-btn:hover { border-color: var(--accent); }
+    main {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    #chat {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .msg {
+      max-width: 860px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 14px 16px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      line-height: 1.65;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg.user {
+      background: #162238;
+      border-color: #263b5e;
+    }
+    .msg-role {
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--accent);
+      margin-bottom: 6px;
+      text-transform: uppercase;
+    }
+    .msg.assistant .msg-role { color: var(--emerald); }
+    details.think-box {
+      background: var(--think-bg);
+      border: 1px solid var(--think-border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+    }
+    details.think-box summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--amber);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      user-select: none;
+    }
+    .think-content {
+      margin-top: 8px;
+      font-size: 13px;
+      color: var(--muted);
+      white-space: pre-wrap;
+    }
+    .answer-content {
+      font-size: 15px;
+      color: var(--text);
+      white-space: pre-wrap;
+    }
+    .msg-stats {
+      margin-top: 8px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--muted);
+    }
+    .composer {
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+      padding: 14px 20px;
+    }
+    .composer-inner {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+    }
+    #prompt {
+      flex: 1;
+      min-height: 50px;
+      max-height: 180px;
+      resize: vertical;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 14px;
+      font-family: inherit;
+    }
+    #prompt:focus { outline: none; border-color: var(--accent); }
+    button.primary {
+      background: var(--accent);
+      color: #06101d;
+      border: none;
+      border-radius: 10px;
+      padding: 12px 18px;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button.primary:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.stop {
+      background: #ef4444;
+      color: white;
+      border: none;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 14px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>logos-llm</h1>
+      <span class="badge">ZERO-DEP RUST</span>
+      <span class="badge ok" id="status-badge">READY</span>
+    </div>
+    <div class="metrics">
+      <div class="metric">PREFILL<strong id="m-prefill">-- tok/s</strong></div>
+      <div class="metric">DECODE<strong id="m-decode">-- tok/s</strong></div>
+      <div class="metric">TOKENS<strong id="m-tokens">0</strong></div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div>
+        <div class="section-title">Engine &amp; Hardware</div>
+        <div class="kv" id="engine-info">Loading...</div>
+      </div>
+
+      <div>
+        <div class="section-title">Parameters</div>
+        <label>Max Tokens</label>
+        <input type="number" id="max-tokens" value="256" min="16" max="2048" />
+        <label style="margin-top:8px;">Temperature (<span id="temp-val">0.0</span>)</label>
+        <input type="range" id="temperature" min="0" max="1.5" step="0.1" value="0.0" />
+        <label style="margin-top:8px;">Top-p (<span id="topp-val">0.95</span>)</label>
+        <input type="range" id="top-p" min="0.1" max="1.0" step="0.05" value="0.95" />
+        <label style="margin-top:8px;">System Prompt (optional)</label>
+        <textarea id="system-prompt" class="sys" rows="3" placeholder="日本語で簡潔かつ正確に答えてください。"></textarea>
+      </div>
+
+      <div>
+        <div class="section-title">Quick Prompts</div>
+        <button class="preset-btn" data-p="1 + 2 * 3 はいくつですか？日本語で簡潔に答えてください。">数式推論テスト（1 + 2 * 3）</button>
+        <button class="preset-btn" data-p="RustでLLMを自作するメリットを3つ、日本語で簡潔に挙げてください。">Rust LLM 自作のメリット</button>
+        <button class="preset-btn" data-p="フィボナッチ数列の第10項を求めるRust関数を書いてください。">Rust コーディングテスト</button>
+      </div>
+    </aside>
+
+    <main>
+      <div id="chat">
+        <div class="msg assistant">
+          <div class="msg-role">logos-llm · DeepSeek-R1 Cockpit</div>
+          <div class="answer-content">外部クレート依存ゼロの純粋 Rust 推論エンジンが稼働中です。
+プロンプトを入力すると、DeepSeek-R1 の &lt;think&gt; 思考プロセスと最終回答をリアルタイムで分離表示します。
+Gemini 等の外部ツールからは POST /api/generate または POST /v1/chat/completions で直接呼び出せます。</div>
+        </div>
+      </div>
+
+      <div class="composer">
+        <div class="composer-inner">
+          <textarea id="prompt" placeholder="プロンプトを入力 (Cmd+Enter または Ctrl+Enter で送信)..."></textarea>
+          <button class="stop" id="stop-btn">停止</button>
+          <button class="primary" id="send-btn">送信</button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    const chat = document.getElementById('chat');
+    const promptEl = document.getElementById('prompt');
+    const sendBtn = document.getElementById('send-btn');
+    const stopBtn = document.getElementById('stop-btn');
+    const statusBadge = document.getElementById('status-badge');
+    const tempEl = document.getElementById('temperature');
+    const toppEl = document.getElementById('top-p');
+    let controller = null;
+
+    tempEl.oninput = () => document.getElementById('temp-val').textContent = tempEl.value;
+    toppEl.oninput = () => document.getElementById('topp-val').textContent = toppEl.value;
+
+    document.querySelectorAll('.preset-btn').forEach(btn => {
+      btn.onclick = () => {
+        promptEl.value = btn.dataset.p;
+        promptEl.focus();
+      };
+    });
+
+    async function loadInfo() {
+      try {
+        const res = await fetch('/api/info');
+        const info = await res.json();
+        document.getElementById('engine-info').textContent =
+          `runtime: ${info.runtime}\n` +
+          `model:   ${info.model_type} (${info.num_hidden_layers}L)\n` +
+          `hidden:  ${info.hidden_size}\n` +
+          `heads:   ${info.num_attention_heads}Q / ${info.num_key_value_heads}KV\n` +
+          `vocab:   ${info.vocab_size}\n` +
+          `threads: ${info.num_threads}`;
+      } catch (e) {
+        document.getElementById('engine-info').textContent = 'Offline: ' + e;
+      }
+    }
+
+    function appendUserMsg(text) {
+      const div = document.createElement('div');
+      div.className = 'msg user';
+      div.innerHTML = `<div class="msg-role">User / Gemini Input</div><div class="answer-content"></div>`;
+      div.querySelector('.answer-content').textContent = text;
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    function createAssistantMsg() {
+      const div = document.createElement('div');
+      div.className = 'msg assistant';
+      div.innerHTML = `
+        <div class="msg-role">logos-llm</div>
+        <details class="think-box" open>
+          <summary>🧠 思考プロセス (&lt;think&gt;)</summary>
+          <div class="think-content"></div>
+        </details>
+        <div class="answer-content"></div>
+        <div class="msg-stats"></div>
+      `;
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+      return {
+        thinkEl: div.querySelector('.think-content'),
+        answerEl: div.querySelector('.answer-content'),
+        statsEl: div.querySelector('.msg-stats'),
+      };
+    }
+
+    async function send() {
+      const prompt = promptEl.value.trim();
+      if (!prompt || controller) return;
+
+      appendUserMsg(prompt);
+      promptEl.value = '';
+      const ui = createAssistantMsg();
+
+      controller = new AbortController();
+      sendBtn.disabled = true;
+      stopBtn.style.display = 'inline-block';
+      statusBadge.textContent = 'GENERATING';
+
+      let raw = '';
+      let tokCount = 0;
+
+      try {
+        const res = await fetch('/api/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            prompt,
+            system: document.getElementById('system-prompt').value.trim(),
+            max_tokens: parseInt(document.getElementById('max-tokens').value, 10) || 256,
+            temperature: parseFloat(tempEl.value) || 0.0,
+            top_p: parseFloat(toppEl.value) || 0.95,
+          }),
+        });
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
+            const evt = JSON.parse(line.slice(6));
+            if (evt.type === 'token') {
+              raw += evt.text;
+              tokCount += 1;
+              document.getElementById('m-tokens').textContent = tokCount;
+              const endIdx = raw.indexOf('</think>');
+              if (endIdx === -1) {
+                ui.thinkEl.textContent = raw;
+              } else {
+                ui.thinkEl.textContent = raw.slice(0, endIdx).trim();
+                ui.answerEl.textContent = raw.slice(endIdx + 8).trimStart();
+              }
+              chat.scrollTop = chat.scrollHeight;
+            } else if (evt.type === 'done') {
+              document.getElementById('m-prefill').textContent = evt.prefill_tps.toFixed(2) + ' tok/s';
+              document.getElementById('m-decode').textContent = evt.decode_tps.toFixed(2) + ' tok/s';
+              ui.statsEl.textContent =
+                `prefill: ${evt.prefill_tokens} tok (${evt.prefill_tps.toFixed(2)} tok/s) | ` +
+                `decode: ${evt.decode_tokens} tok (${evt.decode_tps.toFixed(2)} tok/s)`;
+            } else if (evt.type === 'error') {
+              ui.answerEl.textContent = 'Error: ' + evt.message;
+            }
+          }
+        }
+      } catch (e) {
+        if (e.name !== 'AbortError') {
+          ui.answerEl.textContent += '\n[Error] ' + e.message;
+        }
+      } finally {
+        controller = null;
+        sendBtn.disabled = false;
+        stopBtn.style.display = 'none';
+        statusBadge.textContent = 'READY';
+      }
+    }
+
+    sendBtn.onclick = send;
+    stopBtn.onclick = () => { if (controller) controller.abort(); };
+    promptEl.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') send();
+    });
+
+    loadInfo();
+  </script>
+</body>
+</html>

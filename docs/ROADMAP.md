@@ -25,7 +25,7 @@
 - [x] RMSNorm / RoPE / Grouped-Query Attention（GQA・QKV bias 対応）＋ KV Cache / SwiGLU
 - [x] サンプリング（Greedy / Temperature / Top-p）＋ 日本語ストリーミングデコーダ
 - [x] **マイルストーン**：`DeepSeek-R1-Distill-Qwen-1.5B` の `.safetensors` を依存ゼロの自作 Rust エンジンで読み込み、Mac M4 上で **11.11 tok/s** で `<think>` 付き応答生成に成功
-- [ ] Gemini からの入力連携インターフェース（CLI / stdin・JSON I/O）の整備
+- [x] Gemini からの入力連携インターフェース（CLI / stdin・ローカル HTTP API `/v1/chat/completions`・SSE `/api/generate`）＋ Rust バイナリ内蔵の軽量 Web コックピット UI（`<think>` 折りたたみ表示・`tok/s` メーター）
 
 ## Phase 4: 量子化 & アーキテクチャ別最適化（M4 × `king@mini`）
 - [ ] 4bit / 8bit 量子化フォーマットのデコーダ＆量子化行列積実装
