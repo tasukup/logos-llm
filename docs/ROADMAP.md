@@ -30,8 +30,8 @@
 ## Phase 4: 量子化 & アーキテクチャ別最適化（M4 × `king@mini`）
 - [x] 4bit（`Q4_0`）/ 8bit（`Q8_0`）ブロック量子化＆量子化行列ベクトル積実装（`Q8_0` で M4 1.5B が **12.10 tok/s / RAM -38%**）
 - [x] マルチシャード `.safetensors` 対応＋`Qwen2.5-7B-Instruct`（76 億パラメータ）を M4（5.38 GiB）× `king@mini`（3.25 GiB）で分散稼働
-- [ ] **Mac M4 さらなる高速化**：ARM NEON `sdot` / Accelerate（BLAS）/ Metal コンピュートシェーダ
-- [ ] **Intel Mac (`king@mini`) さらなる高速化**：AVX2 / FMA イントリンシック最適化
+- [x] **Mac M4 高速化**：ARM64 NEON `SDOT`（`vdotq_s32`）＋ macOS `Accelerate.framework`（`cblas_sdot` FFI）→ **1.5B 30.50 tok/s**
+- [x] **Intel Mac (`king@mini`) 高速化**：x86_64 AVX2 `VPMADDUBSW` + `VPMADDWD` ＋ 22/6 最適層配分 → **7B 分散 3.39 tok/s（4.77 倍速）**
 
 ## Phase 5: 2 台フル活用・分散推論 & 役割分担（M4 × `king@mini`）
 - [x] **分散推論（Pipeline Parallelism）**：Transformer の層（M4: `0..20` / `king@mini`: `20..28`）を分割配置し、自作 Rust TCP バイナリプロトコルで隠れ状態（6KB）を往復転送して異種アーキテクチャ（`arm64` macOS × `x86_64` Debian Linux）で **5.83 tok/s・出力 100% 一致** を達成

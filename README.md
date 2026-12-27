@@ -28,6 +28,7 @@ Rust による**完全フルスクラッチ（外部 ML フレームワーク不
 - [005: ゼロ依存ローカル HTTP API & 内蔵 Web コックピット UI（`logos serve`）](docs/devlog/005-web-cockpit-and-http-api.md)（2026-12-27）
 - [006: Mac M4 × Intel Mac (`king@mini`) 異種アーキテクチャ LAN 分散推論達成](docs/devlog/006-distributed-m4-king-mini.md)（2026-12-27）
 - [007: `Qwen2.5-7B-Instruct` 7B 分散稼働・Q8_0/Q4_0 量子化・Qiita ドラフト第1回完成](docs/devlog/007-qwen25-7b-distributed-and-quantization.md)（2026-12-27）
+- [008: NEON `SDOT` + AVX2 `VPMADDUBSW` + `Accelerate` FFI 爆速化（1.5B 30.5 tok/s / 7B 分散 3.39 tok/s）](docs/devlog/008-simd-sdot-avx2-accelerate-speedup.md)（2026-12-27）
 
 ## Qiita 投稿計画
 
