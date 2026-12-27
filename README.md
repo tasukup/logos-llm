@@ -23,6 +23,7 @@ Rust による**完全フルスクラッチ（外部 ML フレームワーク不
 - [000: プロジェクト始動・方針決定](docs/devlog/000-kickoff.md)（2026-12-27）
 - [001: 頭脳戦略とターゲットアーキテクチャ決定](docs/devlog/001-architecture-decision.md)（2026-12-27）
 - [002: Intel Mac (`king@mini`) フル活用設計と Qiita 発信計画](docs/devlog/002-king-mini-and-qiita-plan.md)（2026-12-27）
+- [003: Phase 1 & 2 完了 — 実モデル DeepSeek-R1-Distill-Qwen-1.5B 読み込み＆BPE 往復検証](docs/devlog/003-phase1-phase2-verified.md)（2026-12-27）
 
 ## Qiita 投稿計画
 

@@ -14,7 +14,7 @@
 - [x] `.safetensors` バイナリパーサのフルスクラッチ実装（ヘッダ遅延読み込み・F32/BF16/F16 デコード）
 - [x] `config.json` パーサ（Qwen2.5 / DeepSeek-R1-Distill-Qwen 互換パラメータ読み込み）
 - [ ] 基本テンソル演算（行列積 `matmul`、要素演算、Softmax、SiLU、RMSNorm）
-- [ ] 実モデル（`DeepSeek-R1-Distill-Qwen-1.5B`）の `.safetensors` / `config.json` 実データ読み込み検証
+- [x] 実モデル（`DeepSeek-R1-Distill-Qwen-1.5B`）の `.safetensors`（339 テンソル / 1.78B パラメータ / 3.39 GiB）と `config.json` 実データ読み込み検証
 
 ## Phase 2: トークナイザ（BPE）
 - [x] Hugging Face `tokenizer.json`（バイトレベル BPE）のフルスクラッチ実装
