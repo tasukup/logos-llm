@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod json;
+pub mod model;
 pub mod safetensors;
 pub mod tensor;
 pub mod tokenizer;

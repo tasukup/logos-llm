@@ -217,16 +217,31 @@ impl SafetensorsFile {
         })
     }
 
+    /// Opens the underlying file handle for batched sequential tensor reads.
+    pub fn open_file(&self) -> Result<File, String> {
+        File::open(&self.path)
+            .map_err(|e| format!("failed to open '{}': {e}", self.path.display()))
+    }
+
+    /// Returns whether a tensor with the given name exists in the header.
+    pub fn contains(&self, name: &str) -> bool {
+        self.header.tensors.contains_key(name)
+    }
+
     /// Loads a single tensor by name and converts `F32` / `BF16` / `F16` to dense `f32`.
     pub fn load_tensor_f32(&self, name: &str) -> Result<Tensor, String> {
+        let mut file = self.open_file()?;
+        self.load_tensor_f32_with(&mut file, name)
+    }
+
+    /// Loads a single tensor as dense `f32` using an already-open file handle.
+    pub fn load_tensor_f32_with(&self, file: &mut File, name: &str) -> Result<Tensor, String> {
         let info = self
             .header
             .tensors
             .get(name)
             .ok_or_else(|| format!("tensor '{name}' not found in '{}'", self.path.display()))?;
 
-        let mut file = File::open(&self.path)
-            .map_err(|e| format!("failed to open '{}': {e}", self.path.display()))?;
         let offset = self.header.data_start + info.data_offsets.0 as u64;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| format!("failed to seek to tensor '{name}': {e}"))?;
@@ -236,6 +251,39 @@ impl SafetensorsFile {
             .map_err(|e| format!("failed to read tensor '{name}': {e}"))?;
 
         decode_raw_to_f32(info, &raw)
+    }
+
+    /// Loads a single `BF16` tensor directly into `Vec<u16>` (half the RAM of `f32`).
+    pub fn load_tensor_bf16_with(
+        &self,
+        file: &mut File,
+        name: &str,
+    ) -> Result<(Vec<usize>, Vec<u16>), String> {
+        let info = self
+            .header
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor '{name}' not found in '{}'", self.path.display()))?;
+        if info.dtype != DType::BF16 {
+            return Err(format!(
+                "expected BF16 for tensor '{name}', got {:?}",
+                info.dtype
+            ));
+        }
+
+        let offset = self.header.data_start + info.data_offsets.0 as u64;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("failed to seek to tensor '{name}': {e}"))?;
+
+        let mut raw = vec![0u8; info.byte_len()];
+        file.read_exact(&mut raw)
+            .map_err(|e| format!("failed to read tensor '{name}': {e}"))?;
+
+        let mut data = Vec::with_capacity(info.num_elements());
+        for &chunk in raw.as_chunks::<2>().0 {
+            data.push(u16::from_le_bytes(chunk));
+        }
+        Ok((info.shape.clone(), data))
     }
 }
 

@@ -22,9 +22,9 @@
 - [x] 日本語・英語・数字混在テキストでのエンコード／デコード実データ往復テスト（151,665 語彙）
 
 ## Phase 3: Transformer 推論エンジン（1.5B〜3B 稼働）
-- [ ] RMSNorm / RoPE / Grouped-Query Attention（GQA）＋ KV Cache / SwiGLU
-- [ ] サンプリング（Greedy / Temperature / Top-k / Top-p）
-- [ ] **マイルストーン**：Qwen 1.5B / DeepSeek-R1-Distill-Qwen-1.5B の `.safetensors` を自作 Rust エンジンで読み込み、日本語・英語で応答生成する
+- [x] RMSNorm / RoPE / Grouped-Query Attention（GQA・QKV bias 対応）＋ KV Cache / SwiGLU
+- [x] サンプリング（Greedy / Temperature / Top-p）＋ 日本語ストリーミングデコーダ
+- [x] **マイルストーン**：`DeepSeek-R1-Distill-Qwen-1.5B` の `.safetensors` を依存ゼロの自作 Rust エンジンで読み込み、Mac M4 上で **11.11 tok/s** で `<think>` 付き応答生成に成功
 - [ ] Gemini からの入力連携インターフェース（CLI / stdin・JSON I/O）の整備
 
 ## Phase 4: 量子化 & アーキテクチャ別最適化（M4 × `king@mini`）

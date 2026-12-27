@@ -203,6 +203,14 @@ impl Tokenizer {
         out
     }
 
+    /// Creates a stateful UTF-8 streaming decoder for clean token-by-token Japanese/Unicode output.
+    pub fn stream_decoder(&self) -> StreamDecoder<'_> {
+        StreamDecoder {
+            tokenizer: self,
+            pending: Vec::new(),
+        }
+    }
+
     fn is_added_token(&self, id: u32) -> bool {
         self.added_tokens.iter().any(|(_, tid)| *tid == id)
     }
@@ -421,6 +429,75 @@ fn match_contraction(s: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Stateful streaming UTF-8 decoder that buffers incomplete multi-byte sequences
+/// (e.g., 3-byte Japanese characters split across BPE tokens) until valid UTF-8 is formed.
+pub struct StreamDecoder<'a> {
+    tokenizer: &'a Tokenizer,
+    pending: Vec<u8>,
+}
+
+impl<'a> StreamDecoder<'a> {
+    /// Pushes one token ID and returns any newly completed valid UTF-8 text.
+    pub fn push(&mut self, id: u32) -> String {
+        let Some(tok) = self.tokenizer.id_to_token.get(&id) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        if self.tokenizer.is_added_token(id) {
+            if !self.pending.is_empty() {
+                out.push_str(&String::from_utf8_lossy(&self.pending));
+                self.pending.clear();
+            }
+            out.push_str(tok);
+            return out;
+        }
+
+        for ch in tok.chars() {
+            if let Some(&b) = self.tokenizer.char_to_byte.get(&ch) {
+                self.pending.push(b);
+            } else {
+                if !self.pending.is_empty() {
+                    out.push_str(&String::from_utf8_lossy(&self.pending));
+                    self.pending.clear();
+                }
+                out.push(ch);
+            }
+        }
+
+        // Flush longest valid UTF-8 prefix from `self.pending`.
+        match std::str::from_utf8(&self.pending) {
+            Ok(s) => {
+                out.push_str(s);
+                self.pending.clear();
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                if valid_up_to > 0 {
+                    out.push_str(std::str::from_utf8(&self.pending[..valid_up_to]).unwrap());
+                    self.pending.drain(..valid_up_to);
+                }
+                // If the error is definitely invalid (not just incomplete), flush replacement char.
+                if let Some(err_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    self.pending.drain(..err_len);
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Flushes any remaining buffered bytes at the end of generation.
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
+    }
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ Rust による**完全フルスクラッチ（外部 ML フレームワーク不
 - [001: 頭脳戦略とターゲットアーキテクチャ決定](docs/devlog/001-architecture-decision.md)（2026-12-27）
 - [002: Intel Mac (`king@mini`) フル活用設計と Qiita 発信計画](docs/devlog/002-king-mini-and-qiita-plan.md)（2026-12-27）
 - [003: Phase 1 & 2 完了 — 実モデル DeepSeek-R1-Distill-Qwen-1.5B 読み込み＆BPE 往復検証](docs/devlog/003-phase1-phase2-verified.md)（2026-12-27）
+- [004: Phase 3 達成 — 依存ゼロの自作 Rust エンジンで DeepSeek-R1 が初めて喋った日（11.11 tok/s）](docs/devlog/004-phase3-first-words-deepseek-r1.md)（2026-12-27）
 
 ## Qiita 投稿計画
 
