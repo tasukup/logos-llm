@@ -2,9 +2,16 @@
 
 - **日付**: 2026-12-27
 
-## 1. Intel Mac（`king@mini`）の資源をフル活用するアーキテクチャ
+## 1. Intel Mac（`king@mini`）の実測スペックとフル活用アーキテクチャ
 
-Mac M4（16GB）単体にとどまらず、Intel Mac（`king@mini`）の CPU・メモリ・ストレージを単なる予備機ではなく**能動的な計算ノード**として組み込む。
+SSH 計測により判明した `king@mini` の実機スペック：
+- **OS / Kernel**: Debian GNU/Linux 12 (bookworm) / カスタムカーネル `Linux 7.4.0-mini-hacks+` (`x86_64`)
+- **CPU**: Intel Core i7-4578U @ 3.00GHz（2 コア 4 スレッド、**AVX2 / FMA / F16C 対応**）
+- **RAM**: **15 GiB**（OS 常駐消費わずか約 418 MiB、利用可能約 15 GiB）
+- **ストレージ**: 空き **104 GB**（モデル倉庫・量子化キャッシュに最適）
+- **2 台合算メモリ**: Mac M4（16 GiB）＋ `king@mini`（15 GiB）＝ **計 31 GiB**
+
+Mac M4（16GB）単体にとどまらず、`king@mini` のほぼ丸ごと空いている 15 GiB RAM・AVX2/F16C 命令セット・104 GB ストレージを**能動的な計算・ストレージノード**として組み込む。
 
 ### 活用パターン A: LAN 分散推論（Pipeline Parallelism）
 - Transformer のブロック層（例：全 28 層や 48 層）を、M4 と `king@mini` のメモリ容量・演算速度比に応じて**層単位で分割**する。

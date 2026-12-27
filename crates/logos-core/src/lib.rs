@@ -1,5 +1,8 @@
 //! `logos-core`: Full-scratch Rust LLM engine with zero external ML framework dependencies.
 
+pub mod config;
+pub mod json;
+pub mod safetensors;
 pub mod tensor;
 
 /// Returns basic runtime environment info for diagnostics and benchmarking.
@@ -9,7 +12,10 @@ pub fn runtime_info() -> String {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    format!("logos-core v{} ({os}/{arch}, logical_cpus={threads})", env!("CARGO_PKG_VERSION"))
+    format!(
+        "logos-core v{} ({os}/{arch}, logical_cpus={threads})",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 #[cfg(test)]

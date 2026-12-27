@@ -7,13 +7,14 @@
 - [x] リポジトリ構成・開発記録テンプレートの整備
 - [x] Rust ツールチェーン環境構築（Mac M4: `rustc 1.101.0`）
 - [x] Cargo ワークスペース初期化・テスト基盤整備（`logos-core` / `logos-cli`）
-- [ ] Intel Mac（`king@mini`）のスペック計測・Rust 環境整備・クロス検証確認
+- [x] Intel Mac（`king@mini` / Debian 12 `x86_64` / i7-4578U AVX2+F16C / 15 GiB RAM）のスペック計測
+- [ ] `king@mini` への Rust 環境整備・クロス動作検証
 
 ## Phase 1: モデルローダ & テンソル基盤
-- [ ] `.safetensors` バイナリパーサのフルスクラッチ実装（ゼロコピー mmap 対応）
-- [ ] `config.json` パーサ（Qwen2.5 / DeepSeek-R1-Distill-Qwen 互換パラメータ読み込み）
-- [ ] 基本テンソル演算（F32 / BF16 / FP16 変換、行列積 `matmul`、要素演算、Softmax、SiLU）
-- [ ] 単体テストによる数値精度検証
+- [x] `.safetensors` バイナリパーサのフルスクラッチ実装（ヘッダ遅延読み込み・F32/BF16/F16 デコード）
+- [x] `config.json` パーサ（Qwen2.5 / DeepSeek-R1-Distill-Qwen 互換パラメータ読み込み）
+- [ ] 基本テンソル演算（行列積 `matmul`、要素演算、Softmax、SiLU、RMSNorm）
+- [ ] 実モデル（`DeepSeek-R1-Distill-Qwen-1.5B`）の `.safetensors` / `config.json` 実データ読み込み検証
 
 ## Phase 2: トークナイザ（BPE）
 - [ ] Hugging Face `tokenizer.json`（バイトレベル BPE）のフルスクラッチ実装
@@ -35,7 +36,7 @@
 ## Phase 5: 2 台フル活用・分散推論 & 役割分担（M4 × `king@mini`）
 - [ ] **分散推論（Pipeline Parallelism）**：Transformer の層（Layer 0..k / k..N）を Mac M4 と `king@mini` に分割配置し、自作 Rust TCP バイナリプロトコルで隠れ状態（Hidden States）を転送して 2 台合算メモリで大型モデルを駆動
 - [ ] **常駐ワーカー分業**：`king@mini` 側でのモデル倉庫・量子化変換バッチ・RAG/Embedding 検索サーバー・軽量補助モデル常駐
-- [ ] ローカル HTTP API サーバー化（Gemini からのシームレスな呼び出し対応）
+- [ ] ローカル HTTP API サーバー化（Gemini からのシームレスな呼び出し対応）＋ Rust バイナリ内蔵の軽量 Web コックピット UI（`<think>` 折りたたみ表示・M4/`king@mini` 稼働メトリクス可視化）
 
 ## Phase 6: 独自化・Qiita 発信完了 & 将来拡張
 - [ ] Qiita 連載記事の執筆・公開（全フェーズの顛末・コード・ベンチマーク・失敗談を含む）
