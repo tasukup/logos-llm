@@ -26,6 +26,7 @@ Rust による**完全フルスクラッチ（外部 ML フレームワーク不
 - [003: Phase 1 & 2 完了 — 実モデル DeepSeek-R1-Distill-Qwen-1.5B 読み込み＆BPE 往復検証](docs/devlog/003-phase1-phase2-verified.md)（2026-12-27）
 - [004: Phase 3 達成 — 依存ゼロの自作 Rust エンジンで DeepSeek-R1 が初めて喋った日（11.11 tok/s）](docs/devlog/004-phase3-first-words-deepseek-r1.md)（2026-12-27）
 - [005: ゼロ依存ローカル HTTP API & 内蔵 Web コックピット UI（`logos serve`）](docs/devlog/005-web-cockpit-and-http-api.md)（2026-12-27）
+- [006: Mac M4 × Intel Mac (`king@mini`) 異種アーキテクチャ LAN 分散推論達成](docs/devlog/006-distributed-m4-king-mini.md)（2026-12-27）
 
 ## Qiita 投稿計画
 
