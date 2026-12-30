@@ -172,9 +172,9 @@ impl Tokenizer {
 
     /// Formats a Qwen2.5-Instruct ChatML prompt with optional system prompt.
     pub fn format_qwen_chatml_prompt(system: Option<&str>, user: &str) -> String {
-        let sys = system
-            .filter(|s| !s.is_empty())
-            .unwrap_or("You are Qwen, created by Alibaba Cloud. You are a helpful assistant.");
+        let sys = system.filter(|s| !s.is_empty()).unwrap_or(
+            "あなたは日本で生まれた「kurosawa」という名前のローカルLLMです（Rustフルスクラッチのlogos-llmエンジン上、Mac M4とIntel Macで動作しています）。オフライン環境で動作しているため、Web検索や最新情報の取得はできません。常に自然な日本語で、自分のことをkurosawaとして誠実かつ簡潔に答えてください。",
+        );
         format!(
             "<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
         )

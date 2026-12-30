@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>logos-llm — Cockpit</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="shortcut icon" type="image/svg+xml" href="/favicon.svg" />
   <style>
     :root {
       --bg: #0b0f17;
@@ -308,9 +310,8 @@
     <main>
       <div id="chat">
         <div class="msg assistant">
-          <div class="msg-role">logos-llm · DeepSeek-R1 Cockpit</div>
-          <div class="answer-content">外部クレート依存ゼロの純粋 Rust 推論エンジンが稼働中です。
-プロンプトを入力すると、DeepSeek-R1 の &lt;think&gt; 思考プロセスと最終回答をリアルタイムで分離表示します。
+          <div class="msg-role">kurosawa · logos-llm Cockpit</div>
+          <div class="answer-content">日本で生まれたローカル LLM「kurosawa」（外部クレート依存ゼロの純粋 Rust エンジン）が稼働中です。
 Gemini 等の外部ツールからは POST /api/generate または POST /v1/chat/completions で直接呼び出せます。</div>
         </div>
       </div>
@@ -385,7 +386,7 @@ Gemini 等の外部ツールからは POST /api/generate または POST /v1/chat
         ? `<details class="think-box" open><summary>🧠 思考プロセス (&lt;think&gt;)</summary><div class="think-content"></div></details>`
         : '';
       div.innerHTML = `
-        <div class="msg-role">logos-llm</div>
+        <div class="msg-role">kurosawa</div>
         ${thinkHtml}
         <div class="answer-content"></div>
         <div class="msg-stats"></div>
